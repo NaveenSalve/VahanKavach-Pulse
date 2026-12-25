@@ -560,12 +560,35 @@ export function VideoAnalysisPlayer({
               </div>
             )}
 
-            {session?.status === 'failed' && (
-              <div className="absolute inset-x-4 bottom-4 px-4 py-3 rounded-lg bg-red-950/90 border border-red-500/70 text-red-100 text-xs">
-                <span className="font-semibold">Analysis failed: </span>
-                {session.errorMessage || 'Unable to process uploaded video.'}
-              </div>
-            )}
+            {session?.status === 'failed' && (() => {
+              const msg = session.errorMessage || 'Unable to process uploaded video.';
+              const isWorkerMissing = /worker_unavailable|model_not_loaded|rt-detr|127\.0\.0\.1:8765/i.test(msg);
+              return (
+                <div className="absolute inset-x-4 bottom-4 px-4 py-3 rounded-lg bg-red-950/95 border border-red-500/75 text-red-100 text-xs space-y-1.5 backdrop-blur-sm">
+                  <div className="font-semibold text-red-200">
+                    {isWorkerMissing
+                      ? 'Local RT-DETR Worker Required for New Video Analysis'
+                      : 'Video Analysis Failed'}
+                  </div>
+                  <div className="text-red-100/90 leading-relaxed">{msg}</div>
+                  {isWorkerMissing && (
+                    <div className="text-[11px] text-amber-200 pt-1">
+                      Download &amp; run the local CV worker from{' '}
+                      <a
+                        href="https://github.com/NaveenSalve/VahanKavach-Pulse"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="underline text-cyan-300 hover:text-cyan-200"
+                      >
+                        GitHub (VahanKavach-Pulse)
+                      </a>
+                      : run <span className="font-mono">.\cv_worker\setup.ps1</span> then{' '}
+                      <span className="font-mono">.\cv_worker\start_worker.ps1</span> (Windows). You can also switch the session dropdown above to view the 3 pre-analyzed default videos.
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </>
         )}
       </div>

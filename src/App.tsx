@@ -735,6 +735,14 @@ export default function App() {
               defaultSpeedLimit={defaultSpeedLimit}
               recentVideos={videos}
               onVideosUpdated={() => void refreshCatalog()}
+              onViewPreAnalyzed={() => {
+                setDataMode('actual');
+                const playable =
+                  sessions.find((s) => s.status === 'completed' && s.video?.fileAvailable !== false) ||
+                  sessions[0];
+                if (playable) setActiveSessionId(playable.id);
+                setPage('dashboard');
+              }}
             />
           )}
 

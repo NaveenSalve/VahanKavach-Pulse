@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Crosshair,
+  Download,
+  ExternalLink,
   Film,
+  Loader2,
   Play,
+  RefreshCw,
   RotateCcw,
   UploadCloud,
 } from 'lucide-react';
@@ -16,13 +21,14 @@ import type {
   NormalizedPoint,
   VideoFileRecord,
 } from '../types/api';
-import { api, formatMmSs } from '../services/api';
+import { api, formatMmSs, type HealthInfo } from '../services/api';
 
 interface UploadAnalysisPageProps {
   onSessionStarted: (session: AnalysisSession) => void;
   defaultSpeedLimit: number;
   recentVideos: VideoFileRecord[];
   onVideosUpdated: () => void;
+  onViewPreAnalyzed?: () => void;
 }
 
 type DrawTool = 'none' | 'calibration' | 'crossing' | 'blindzone';
@@ -45,6 +51,7 @@ export function UploadAnalysisPage({
   defaultSpeedLimit,
   recentVideos,
   onVideosUpdated,
+  onViewPreAnalyzed,
 }: UploadAnalysisPageProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -52,9 +59,27 @@ export function UploadAnalysisPage({
   const [isDragging, setIsDragging] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [uploadedVideo, setUploadedVideo] = useState<VideoFileRecord | null>(
-    recentVideos[0] || null
-  );
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+  const firstAvailableVideo =
+    recentVideos.find((v) => v.fileAvailable !== false) || recentVideos[0] || null;
+  const [uploadedVideo, setUploadedVideo] = useState<VideoFileRecord | null>(firstAvailableVideo);
+
+  const refreshHealth = async () => {
+    setCheckingHealth(true);
+    try {
+      const h = await api.health();
+      setHealth(h);
+    } catch {
+      setHealth(null);
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshHealth();
+  }, []);
 
   // Configuration state
   const [cameraMode, setCameraMode] = useState<CameraMode>('roadside');
@@ -70,8 +95,9 @@ export function UploadAnalysisPage({
 
   useEffect(() => {
     if (!uploadedVideo && recentVideos.length > 0) {
-      setUploadedVideo(recentVideos[0]);
-      setSampleFrames(recommendSampleFrames(recentVideos[0].durationSec));
+      const preferred = recentVideos.find((v) => v.fileAvailable !== false) || recentVideos[0];
+      setUploadedVideo(preferred);
+      setSampleFrames(recommendSampleFrames(preferred.durationSec));
     }
   }, [recentVideos, uploadedVideo]);
 
@@ -420,10 +446,89 @@ export function UploadAnalysisPage({
         </div>
       </div>
 
+      {health && !health.localCvReady && (
+        <div className="vk-panel p-4 border-amber-500/55 bg-amber-950/35 space-y-2.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <div className="font-display text-sm font-semibold text-amber-100">
+                  Local RT-DETR Analysis Software Not Running ({health.localCvStatus || 'unavailable'})
+                </div>
+                <p className="text-xs text-amber-200/90 leading-relaxed">
+                  {health.localCvError ||
+                    'Video upload works, but running new live AI detection requires the local Python RT-DETR worker on your computer (127.0.0.1:8765). No Gemini or cloud API key is needed.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void refreshHealth()}
+                disabled={checkingHealth}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#061226] hover:bg-sky-900/60 border border-amber-400/40 text-xs font-medium text-amber-100 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingHealth ? 'animate-spin' : ''}`} />
+                <span>Re-check</span>
+              </button>
+              {onViewPreAnalyzed && (
+                <button
+                  type="button"
+                  onClick={onViewPreAnalyzed}
+                  className="px-3 py-1.5 rounded-lg bg-sky-600/80 hover:bg-sky-500 text-xs font-semibold text-white transition-colors"
+                >
+                  Open Pre-Analyzed Videos
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-[#040d1d]/90 border border-sky-500/25 p-3 text-[11px] font-mono text-slate-200 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-cyan-300 font-sans font-semibold">
+              <Download className="w-3.5 h-3.5" />
+              <span>To run live detection on new videos, download & start the local worker:</span>
+            </div>
+            <div className="text-slate-300 break-all">
+              Windows: <span className="text-emerald-300">powershell -ExecutionPolicy Bypass -File .\cv_worker\setup.ps1</span>
+              {' '}then{' '}
+              <span className="text-emerald-300">.\cv_worker\start_worker.ps1</span>
+            </div>
+            <div className="text-slate-300 break-all">
+              Linux/macOS: <span className="text-emerald-300">./cv_worker/setup.sh &amp;&amp; ./cv_worker/start_worker.sh</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 pt-1 font-sans">
+              <a
+                href="https://github.com/NaveenSalve/VahanKavach-Pulse"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-cyan-300 hover:text-cyan-200 underline"
+              >
+                <ExternalLink className="w-3 h-3" />
+                VahanKavach-Pulse GitHub Repo
+              </a>
+              <a
+                href="https://github.com/lyuwenyu/RT-DETR"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 underline"
+              >
+                <ExternalLink className="w-3 h-3" />
+                RT-DETR Open-Source Detector (Apache-2.0)
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="flex items-start gap-2.5 px-4 py-3 rounded-lg bg-red-950/75 border border-red-500/65 text-red-100 text-sm">
           <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-          <span>{error}</span>
+          <div className="space-y-1">
+            <div>{error}</div>
+            <div className="text-xs text-red-200/85">
+              You can still view the 3 pre-analyzed default road videos on the Dashboard without installing the local worker.
+            </div>
+          </div>
         </div>
       )}
 
@@ -460,23 +565,33 @@ export function UploadAnalysisPage({
                 if (f) void handleFile(f);
               }}
             />
-            <UploadCloud className="w-10 h-10 text-cyan-400 mx-auto mb-2.5" />
+            {uploadPct !== null ? (
+              <Loader2 className="w-10 h-10 text-cyan-400 mx-auto mb-2.5 animate-spin" />
+            ) : (
+              <UploadCloud className="w-10 h-10 text-cyan-400 mx-auto mb-2.5" />
+            )}
             <div className="font-display text-base font-semibold text-white">
-              Drag & drop road video here, or click to browse
+              {uploadPct !== null
+                ? uploadPct < 100
+                  ? 'Uploading video to server…'
+                  : 'Validating video stream & generating thumbnail…'
+                : 'Drag & drop road video here, or click to browse'}
             </div>
             <div className="text-xs text-slate-400 mt-1">
-              Supported: MP4, AVI, MOV, M4V, WEBM, MKV · Offline default library below works directly on the server without uploading
+              Supported: MP4, AVI, MOV, M4V, WEBM, MKV · Pre-analyzed default library below works immediately without uploading
             </div>
             {uploadPct !== null && (
               <div className="mt-4 max-w-sm mx-auto">
-                <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+                <div className="h-2.5 rounded-full bg-slate-800 overflow-hidden">
                   <div
-                    className="h-full bg-gradient-to-r from-blue-500 to-cyan-400 transition-all"
-                    style={{ width: `${uploadPct}%` }}
+                    className={`h-full bg-gradient-to-r from-blue-500 via-cyan-400 to-emerald-400 transition-all duration-300 ${
+                      uploadPct >= 100 ? 'animate-pulse' : ''
+                    }`}
+                    style={{ width: `${Math.max(4, uploadPct)}%` }}
                   />
                 </div>
-                <div className="text-xs text-cyan-300 mt-1 font-mono tabular-nums">
-                  Uploading & validating… {uploadPct}%
+                <div className="text-xs text-cyan-300 mt-1.5 font-mono tabular-nums">
+                  {uploadPct < 100 ? `Uploading… ${uploadPct}%` : 'Running FFprobe validation…'}
                 </div>
               </div>
             )}
@@ -667,7 +782,8 @@ export function UploadAnalysisPage({
                         {v.originalName}
                       </div>
                       <div className="text-[10px] font-mono text-slate-400 tabular-nums">
-                        {v.width}×{v.height} · {formatMmSs(v.durationSec)} · Local
+                        {v.width}×{v.height} · {formatMmSs(v.durationSec)} ·{' '}
+                        {v.fileAvailable === false ? 'file missing' : 'Local'}
                       </div>
                     </div>
                   </button>
@@ -763,8 +879,8 @@ export function UploadAnalysisPage({
               className="vk-slider w-full"
             />
             <p className="text-[11px] text-slate-400">
-              {sampleFrames} Gemini Vision requests per run (15 RPM Free Tier safe with backoff).
-              {uploadedVideo ? ` Avg gap: ${(uploadedVideo.durationSec / Math.max(1, sampleFrames - 1)).toFixed(1)}s.` : ''}
+              Uses dense FFmpeg decoding (4 fps default) + local RT-DETR detector (zero Gemini/cloud API calls).
+              {uploadedVideo ? ` Avg sparse ref gap: ${(uploadedVideo.durationSec / Math.max(1, sampleFrames - 1)).toFixed(1)}s.` : ''}
             </p>
           </div>
 
