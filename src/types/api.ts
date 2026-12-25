@@ -117,6 +117,7 @@ export interface DetectionRecord {
   speedKmh: number | null;
   pixelSpeedPxPerSec: number | null;
   sourceLabel?: string;
+  isInterpolated?: boolean;
 }
 
 export interface TrackSummary {
@@ -141,6 +142,8 @@ export interface VehicleSpeedSummary {
   sampleCount: number;
   durationSec: number;
   measurementConfidence: 'high' | 'medium' | 'low';
+  rejectedSamples?: number;
+  lastRejectionReason?: string | null;
 }
 
 export interface BlindZoneOccupant {
@@ -260,6 +263,12 @@ export interface SessionMetrics {
   }>;
   activeBlindZones: Array<'left' | 'right' | 'rear'>;
   sampleFrameTimestamps: number[];
+  calibrationStatusReason?: string;
+  speedQuality?: {
+    acceptedSamples: number;
+    rejectedSamples: number;
+    rejectionCounts: Record<string, number>;
+  };
 }
 
 export interface HeatmapFlowVector {
@@ -277,6 +286,9 @@ export interface HeatmapData {
   gridHeight: number;
   maxValue: number;
   pointCount: number;
+  trackCount?: number;
+  referenceWidth?: number;
+  referenceHeight?: number;
   values: number[]; // flattened gridHeight * gridWidth normalized 0..1
   flowVectors?: HeatmapFlowVector[];
   referenceFrameUrl: string | null;

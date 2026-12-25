@@ -104,8 +104,8 @@ export function UploadAnalysisPage({
   const handleFile = async (file: File) => {
     setError(null);
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    if (!['mp4', 'avi', 'mov'].includes(ext)) {
-      setError('Unsupported file format. Please upload an MP4, AVI, or MOV video.');
+    if (!['mp4', 'avi', 'mov', 'm4v', 'webm', 'mkv'].includes(ext)) {
+      setError('Unsupported file format. Please upload an MP4, AVI, MOV, M4V, WEBM, or MKV video.');
       return;
     }
     setUploadPct(0);
@@ -121,7 +121,70 @@ export function UploadAnalysisPage({
     }
   };
 
-  // Draw interactive calibration / crossing / blind-zone overlays on the preview thumbnail
+  // Compute rendered rect of <img className="object-contain" /> inside the 16:9 container
+  const getImageRect = (canvas: HTMLCanvasElement) => {
+    const cw = canvas.width;
+    const ch = canvas.height;
+    const natW = uploadedVideo?.width || cw;
+    const natH = uploadedVideo?.height || ch;
+    const imgAspect = natW / Math.max(1, natH);
+    const boxAspect = cw / Math.max(1, ch);
+    let width = cw;
+    let height = ch;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (imgAspect > boxAspect) {
+      height = cw / imgAspect;
+      offsetY = (ch - height) / 2;
+    } else {
+      width = ch * imgAspect;
+      offsetX = (cw - width) / 2;
+    }
+    return { offsetX, offsetY, width, height };
+  };
+
+  // Client-side convexity & area preview matching backend validateCalibration()
+  const quadValidation = (() => {
+    if (!calEnabled || calMode !== 'homography_4pt') {
+      return { valid: true, message: '' };
+    }
+    if (quadPoints.length < 4) {
+      return { valid: false, message: `Place ${4 - quadPoints.length} more corner(s): TL → TR → BR → BL` };
+    }
+    if (!Number.isFinite(calWidthMeters) || !Number.isFinite(calLengthMeters) || calWidthMeters < 1 || calLengthMeters < 1) {
+      return { valid: false, message: 'Width and length must each be at least 1 meter.' };
+    }
+    const vw = uploadedVideo?.width || 960;
+    const vh = uploadedVideo?.height || 540;
+    const pts = quadPoints.map((p) => ({ x: p.x * vw, y: p.y * vh }));
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % 4];
+      const c = pts[(i + 2) % 4];
+      const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+      if (Math.abs(cross) < 1e-3) {
+        return { valid: false, message: 'Invalid quad: points are collinear. Click TL → TR → BR → BL.' };
+      }
+      const s = cross > 0 ? 1 : -1;
+      if (sign === 0) sign = s;
+      else if (sign !== s) {
+        return { valid: false, message: 'Invalid quad: self-intersecting / concave ordering. Click TL → TR → BR → BL.' };
+      }
+    }
+    let area = 0;
+    for (let i = 0; i < 4; i++) {
+      const j = (i + 1) % 4;
+      area += pts[i].x * pts[j].y - pts[j].x * pts[i].y;
+    }
+    area = Math.abs(area) / 2;
+    if (area < 600) {
+      return { valid: false, message: `Invalid quad: area too small (${Math.round(area)} px²).` };
+    }
+    return { valid: true, message: `Valid 4-pt plane: ${calWidthMeters}m × ${calLengthMeters}m (${Math.round(area)} px²)` };
+  })();
+
+  // Draw interactive calibration / crossing / blind-zone overlays mapped to the exact rendered frame rect
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -132,13 +195,17 @@ export function UploadAnalysisPage({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
+    const rect = getImageRect(canvas);
+    const px = (nx: number) => rect.offsetX + nx * rect.width;
+    const py = (ny: number) => rect.offsetY + ny * rect.height;
+
     // Blind zone polygon
     if (blindZoneAllowed && zonePoints.length > 0) {
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(zonePoints[0].x * w, zonePoints[0].y * h);
+      ctx.moveTo(px(zonePoints[0].x), py(zonePoints[0].y));
       for (let i = 1; i < zonePoints.length; i++) {
-        ctx.lineTo(zonePoints[i].x * w, zonePoints[i].y * h);
+        ctx.lineTo(px(zonePoints[i].x), py(zonePoints[i].y));
       }
       if (zonePoints.length >= 3) ctx.closePath();
       ctx.fillStyle = 'rgba(239,68,68,0.22)';
@@ -148,7 +215,7 @@ export function UploadAnalysisPage({
       ctx.stroke();
       for (const p of zonePoints) {
         ctx.beginPath();
-        ctx.arc(p.x * w, p.y * h, 4.5, 0, Math.PI * 2);
+        ctx.arc(px(p.x), py(p.y), 4.5, 0, Math.PI * 2);
         ctx.fillStyle = '#fecaca';
         ctx.fill();
       }
@@ -163,14 +230,14 @@ export function UploadAnalysisPage({
       ctx.setLineDash([7, 5]);
       if (crossPoints.length >= 2) {
         ctx.beginPath();
-        ctx.moveTo(crossPoints[0].x * w, crossPoints[0].y * h);
-        ctx.lineTo(crossPoints[1].x * w, crossPoints[1].y * h);
+        ctx.moveTo(px(crossPoints[0].x), py(crossPoints[0].y));
+        ctx.lineTo(px(crossPoints[1].x), py(crossPoints[1].y));
         ctx.stroke();
       }
       ctx.setLineDash([]);
       for (const p of crossPoints) {
         ctx.beginPath();
-        ctx.arc(p.x * w, p.y * h, 5, 0, Math.PI * 2);
+        ctx.arc(px(p.x), py(p.y), 5, 0, Math.PI * 2);
         ctx.fillStyle = '#38bdf8';
         ctx.fill();
       }
@@ -179,31 +246,44 @@ export function UploadAnalysisPage({
 
     // Calibration overlay (4-point road-plane homography OR 2-point linear ref)
     if (calMode === 'homography_4pt' && quadPoints.length > 0) {
+      const okColor = quadPoints.length < 4 || quadValidation.valid ? '#22d3ee' : '#f87171';
+      const fillCol = quadPoints.length < 4 || quadValidation.valid ? 'rgba(34, 211, 238, 0.18)' : 'rgba(248, 113, 113, 0.18)';
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(quadPoints[0].x * w, quadPoints[0].y * h);
+      ctx.moveTo(px(quadPoints[0].x), py(quadPoints[0].y));
       for (let i = 1; i < quadPoints.length; i++) {
-        ctx.lineTo(quadPoints[i].x * w, quadPoints[i].y * h);
+        ctx.lineTo(px(quadPoints[i].x), py(quadPoints[i].y));
       }
       if (quadPoints.length === 4) ctx.closePath();
-      ctx.fillStyle = 'rgba(34, 211, 238, 0.18)';
-      ctx.strokeStyle = '#22d3ee';
+      ctx.fillStyle = fillCol;
+      ctx.strokeStyle = okColor;
       ctx.lineWidth = 2.5;
       if (quadPoints.length >= 3) ctx.fill();
       ctx.stroke();
       const labels = ['TL', 'TR', 'BR', 'BL'];
       quadPoints.forEach((p, idx) => {
         ctx.beginPath();
-        ctx.arc(p.x * w, p.y * h, 6, 0, Math.PI * 2);
-        ctx.fillStyle = '#22d3ee';
+        ctx.arc(px(p.x), py(p.y), 6, 0, Math.PI * 2);
+        ctx.fillStyle = okColor;
         ctx.fill();
         ctx.strokeStyle = '#04101f';
         ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 11px JetBrains Mono, monospace';
-        ctx.fillText(labels[idx] || String(idx + 1), p.x * w + 8, p.y * h - 6);
+        ctx.font = 'bold 12px JetBrains Mono, monospace';
+        ctx.fillText(labels[idx] || String(idx + 1), px(p.x) + 8, py(p.y) - 6);
       });
+      if (quadPoints.length === 4) {
+        const cx = px(quadPoints.reduce((s, p) => s + p.x, 0) / 4);
+        const cy = py(quadPoints.reduce((s, p) => s + p.y, 0) / 4);
+        const tag = `${calWidthMeters}m × ${calLengthMeters}m`;
+        ctx.font = 'bold 12px JetBrains Mono, monospace';
+        const tw = ctx.measureText(tag).width + 12;
+        ctx.fillStyle = 'rgba(4,11,26,0.88)';
+        ctx.fillRect(cx - tw / 2, cy - 11, tw, 22);
+        ctx.fillStyle = okColor;
+        ctx.fillText(tag, cx - tw / 2 + 6, cy + 4);
+      }
       ctx.restore();
     } else if (calPoints.length > 0) {
       ctx.save();
@@ -211,13 +291,13 @@ export function UploadAnalysisPage({
       ctx.lineWidth = 3;
       if (calPoints.length >= 2) {
         ctx.beginPath();
-        ctx.moveTo(calPoints[0].x * w, calPoints[0].y * h);
-        ctx.lineTo(calPoints[1].x * w, calPoints[1].y * h);
+        ctx.moveTo(px(calPoints[0].x), py(calPoints[0].y));
+        ctx.lineTo(px(calPoints[1].x), py(calPoints[1].y));
         ctx.stroke();
       }
       for (const p of calPoints) {
         ctx.beginPath();
-        ctx.arc(p.x * w, p.y * h, 5.5, 0, Math.PI * 2);
+        ctx.arc(px(p.x), py(p.y), 5.5, 0, Math.PI * 2);
         ctx.fillStyle = '#22d3ee';
         ctx.fill();
         ctx.strokeStyle = '#04101f';
@@ -226,14 +306,18 @@ export function UploadAnalysisPage({
       }
       ctx.restore();
     }
-  }, [calMode, calPoints, quadPoints, crossPoints, zonePoints, blindZoneAllowed]);
+  }, [calMode, calPoints, quadPoints, crossPoints, zonePoints, blindZoneAllowed, uploadedVideo, calWidthMeters, calLengthMeters, quadValidation.valid]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (activeTool === 'none' || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
+    const canvas = canvasRef.current;
+    const domRect = canvas.getBoundingClientRect();
+    const imgRect = getImageRect(canvas);
+    const sx = ((e.clientX - domRect.left) / domRect.width) * canvas.width;
+    const sy = ((e.clientY - domRect.top) / domRect.height) * canvas.height;
     const pt: NormalizedPoint = {
-      x: Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)).toFixed(4)),
-      y: Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)).toFixed(4)),
+      x: Number(Math.max(0, Math.min(1, (sx - imgRect.offsetX) / Math.max(1, imgRect.width))).toFixed(4)),
+      y: Number(Math.max(0, Math.min(1, (sy - imgRect.offsetY) / Math.max(1, imgRect.height))).toFixed(4)),
     };
 
     if (activeTool === 'calibration') {
@@ -257,8 +341,8 @@ export function UploadAnalysisPage({
       return;
     }
     setError(null);
-    if (calEnabled && calMode === 'homography_4pt' && quadPoints.length < 4) {
-      setError('Place 4 road-plane corners (TL → TR → BR → BL) for perspective homography, or disable calibration.');
+    if (calEnabled && calMode === 'homography_4pt' && !quadValidation.valid) {
+      setError(quadValidation.message || 'Invalid 4-point road-plane calibration.');
       return;
     }
     if (calEnabled && calMode === 'linear_2pt' && calPoints.length < 2) {
@@ -364,7 +448,7 @@ export function UploadAnalysisPage({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".mp4,.avi,.mov,video/mp4,video/quicktime,video/x-msvideo"
+              accept=".mp4,.avi,.mov,.m4v,.webm,.mkv,video/*"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -377,7 +461,7 @@ export function UploadAnalysisPage({
               Drag & drop road video here, or click to browse
             </div>
             <div className="text-xs text-slate-400 mt-1">
-              Supported: MP4, AVI, MOV · Validated server-side with FFprobe (duration, resolution, FPS, codec)
+              Supported: MP4, AVI, MOV, M4V, WEBM, MKV · Offline default library below works directly on the server without uploading
             </div>
             {uploadPct !== null && (
               <div className="mt-4 max-w-sm mx-auto">
@@ -517,14 +601,40 @@ export function UploadAnalysisPage({
             </div>
           )}
 
-          {/* Previously Uploaded Videos */}
-          {recentVideos.length > 0 && (
-            <div className="vk-panel p-4">
-              <h3 className="font-display text-sm font-semibold text-white mb-2.5">
-                Recent Uploaded Videos
-              </h3>
+          {/* Server Offline Default + Previously Uploaded Videos */}
+          <div className="vk-panel p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-white">
+                  Offline Server Video Library ({recentVideos.length})
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Preloaded default videos run locally on the server — no browser upload needed.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  setError(null);
+                  try {
+                    await api.importDefaultVideos();
+                    onVideosUpdated();
+                  } catch (err: unknown) {
+                    setError(err instanceof Error ? err.message : 'Unable to restore default videos.');
+                  }
+                }}
+                className="px-2.5 py-1 rounded bg-[#0b1f3f] hover:bg-sky-900/70 border border-sky-500/35 text-[11px] font-medium text-cyan-200 transition-colors"
+              >
+                Restore Defaults
+              </button>
+            </div>
+            {recentVideos.length === 0 ? (
+              <p className="text-xs text-slate-400 py-3">
+                No videos stored yet. Click Restore Defaults to load the 4 bundled road videos.
+              </p>
+            ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {recentVideos.slice(0, 6).map((v) => (
+                {recentVideos.slice(0, 8).map((v) => (
                   <button
                     key={v.id}
                     type="button"
@@ -553,14 +663,14 @@ export function UploadAnalysisPage({
                         {v.originalName}
                       </div>
                       <div className="text-[10px] font-mono text-slate-400 tabular-nums">
-                        {v.width}×{v.height} · {formatMmSs(v.durationSec)}
+                        {v.width}×{v.height} · {formatMmSs(v.durationSec)} · Local
                       </div>
                     </div>
                   </button>
                 ))}
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
         {/* Right: Camera & Analytics Configuration */}
@@ -631,23 +741,26 @@ export function UploadAnalysisPage({
             </div>
           </div>
 
-          {/* Sampled Frames */}
+          {/* Sampled Frames (with API Cost & Runtime Transparency) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
-              <label className="font-semibold text-slate-300">Analysis Sample Density</label>
-              <span className="font-mono text-cyan-300 tabular-nums">{sampleFrames} frames</span>
+              <label className="font-semibold text-slate-300">Detection Sample Density</label>
+              <span className="font-mono text-cyan-300 tabular-nums">
+                {sampleFrames} frames · ~{Math.max(4, Math.ceil((sampleFrames / 15) * 60))}s est.
+              </span>
             </div>
             <input
               type="range"
               min={4}
-              max={16}
+              max={20}
               step={1}
               value={sampleFrames}
               onChange={(e) => setSampleFrames(Number(e.target.value))}
               className="vk-slider w-full"
             />
             <p className="text-[11px] text-slate-400">
-              More frames improve tracking continuity and heatmap density at the cost of longer processing time.
+              {sampleFrames} Gemini Vision requests per run (15 RPM Free Tier safe with backoff).
+              {uploadedVideo ? ` Avg gap: ${(uploadedVideo.durationSec / Math.max(1, sampleFrames - 1)).toFixed(1)}s.` : ''}
             </p>
           </div>
 
@@ -690,34 +803,45 @@ export function UploadAnalysisPage({
                 </div>
 
                 {calMode === 'homography_4pt' ? (
-                  <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                    <label className="flex items-center gap-1.5 text-slate-300">
-                      <span>Width (m)</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={200}
-                        step={0.5}
-                        value={calWidthMeters}
-                        onChange={(e) => setCalWidthMeters(Number(e.target.value))}
-                        className="w-16 px-2 py-1 text-xs font-mono rounded bg-[#061226] border border-sky-500/35 text-white tabular-nums"
-                      />
-                    </label>
-                    <label className="flex items-center gap-1.5 text-slate-300">
-                      <span>Length (m)</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={500}
-                        step={0.5}
-                        value={calLengthMeters}
-                        onChange={(e) => setCalLengthMeters(Number(e.target.value))}
-                        className="w-16 px-2 py-1 text-xs font-mono rounded bg-[#061226] border border-sky-500/35 text-white tabular-nums"
-                      />
-                    </label>
-                    <span className="text-[11px] font-mono text-cyan-300 tabular-nums ml-auto">
-                      {quadPoints.length}/4 pts
-                    </span>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                      <label className="flex items-center gap-1.5 text-slate-300">
+                        <span>Width (m)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          step={0.5}
+                          value={calWidthMeters}
+                          onChange={(e) => setCalWidthMeters(Number(e.target.value))}
+                          className="w-16 px-2 py-1 text-xs font-mono rounded bg-[#061226] border border-sky-500/35 text-white tabular-nums"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 text-slate-300">
+                        <span>Length (m)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={500}
+                          step={0.5}
+                          value={calLengthMeters}
+                          onChange={(e) => setCalLengthMeters(Number(e.target.value))}
+                          className="w-16 px-2 py-1 text-xs font-mono rounded bg-[#061226] border border-sky-500/35 text-white tabular-nums"
+                        />
+                      </label>
+                      <span className="text-[11px] font-mono text-cyan-300 tabular-nums ml-auto">
+                        {quadPoints.length}/4 pts
+                      </span>
+                    </div>
+                    <div
+                      className={`text-[11px] px-2.5 py-1.5 rounded border font-mono ${
+                        quadValidation.valid
+                          ? 'bg-emerald-950/60 border-emerald-500/45 text-emerald-300'
+                          : 'bg-amber-950/60 border-amber-500/45 text-amber-200'
+                      }`}
+                    >
+                      {quadValidation.message}
+                    </div>
                   </div>
                 ) : (
                   <div className="flex items-center gap-3">

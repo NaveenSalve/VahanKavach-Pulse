@@ -21,6 +21,7 @@ interface ActiveTrack {
   lastCenterY: number;
   vx: number;
   vy: number;
+  hasVelocity: boolean;
   lastTimestampSec: number;
   lastFrameIndex: number;
   missedFrames: number;
@@ -55,34 +56,59 @@ export class MultiObjectTracker {
   private nextId = 1;
   private activeTracks: ActiveTrack[] = [];
   private readonly maxMissedFrames = 2;
+  private readonly maxTrackAgeSec = 8.0;
 
   update(
     frameIndex: number,
     timestampSec: number,
     detections: RawFrameDetection[]
   ): TrackedDetection[] {
+    // Expire tracks that haven't been observed recently on sparse/moving camera clips
+    this.activeTracks = this.activeTracks.filter(
+      (tr) => timestampSec - tr.lastTimestampSec <= this.maxTrackAgeSec
+    );
+
     const matchedTrackIds = new Set<number>();
     const assigned: TrackedDetection[] = [];
 
-    // Score candidate pairs (same class strongly preferred)
+    // Score candidate pairs — strictly require same object class so IDs never switch class
     const pairs: Array<{ detIdx: number; trackIdx: number; score: number }> = [];
     for (let d = 0; d < detections.length; d++) {
       const det = detections[d];
       const cDet = centerOf(det.bbox);
       for (let t = 0; t < this.activeTracks.length; t++) {
         const tr = this.activeTracks[t];
-        const sameClass = det.objectClass === tr.objectClass;
-        const iou = computeIoU(det.bbox, tr.lastBbox);
-        const dt = Math.max(0, Math.min(3, timestampSec - tr.lastTimestampSec));
-        const predX = Math.max(0, Math.min(1, tr.lastCenterX + tr.vx * dt));
-        const predY = Math.max(0, Math.min(1, tr.lastCenterY + tr.vy * dt));
+        if (det.objectClass !== tr.objectClass) continue;
+
+        const rawDt = Math.max(0, timestampSec - tr.lastTimestampSec);
+        // Reject impossible scale jumps between consecutive frames (likely different vehicle)
+        const detArea = Math.max(1e-5, (det.bbox.xmax - det.bbox.xmin) * (det.bbox.ymax - det.bbox.ymin));
+        const trArea = Math.max(1e-5, (tr.lastBbox.xmax - tr.lastBbox.xmin) * (tr.lastBbox.ymax - tr.lastBbox.ymin));
+        const areaRatio = Math.max(detArea / trArea, trArea / detArea);
+        if (areaRatio > 4.2 && computeIoU(det.bbox, tr.lastBbox) < 0.25) continue;
+
+        // Only extrapolate velocity for short intervals; sparse frame gaps use direct position
+        const useVel = rawDt > 0 && rawDt <= 2.5 && tr.hasVelocity;
+        const predX = useVel ? Math.max(0, Math.min(1, tr.lastCenterX + tr.vx * rawDt)) : tr.lastCenterX;
+        const predY = useVel ? Math.max(0, Math.min(1, tr.lastCenterY + tr.vy * rawDt)) : tr.lastCenterY;
+        const shiftX = predX - tr.lastCenterX;
+        const shiftY = predY - tr.lastCenterY;
+        const predBbox: BoundingBox = useVel
+          ? {
+              xmin: Math.max(0, Math.min(1, tr.lastBbox.xmin + shiftX)),
+              xmax: Math.max(0, Math.min(1, tr.lastBbox.xmax + shiftX)),
+              ymin: Math.max(0, Math.min(1, tr.lastBbox.ymin + shiftY)),
+              ymax: Math.max(0, Math.min(1, tr.lastBbox.ymax + shiftY)),
+            }
+          : tr.lastBbox;
+        const iou = computeIoU(det.bbox, predBbox);
         const dist = Math.hypot(cDet.x - predX, cDet.y - predY);
 
-        // Allow larger centroid movement on sampled video intervals while preventing impossible jumps
-        if (dist > 0.28 && iou < 0.08) continue;
-        if (!sameClass && iou < 0.35) continue;
+        const maxDist = rawDt > 2.5 ? 0.16 : 0.24;
+        if (dist > maxDist && iou < 0.12) continue;
 
-        const score = iou * 2.0 + Math.max(0, 0.28 - dist) * 2.5 + (sameClass ? 0.35 : 0);
+        const areaPenalty = Math.min(0.35, Math.max(0, areaRatio - 1.5) * 0.12);
+        const score = iou * 2.5 + Math.max(0, maxDist - dist) * 2.5 - areaPenalty;
         pairs.push({ detIdx: d, trackIdx: t, score });
       }
     }
@@ -100,11 +126,21 @@ export class MultiObjectTracker {
       const tr = this.activeTracks[pair.trackIdx];
       const c = centerOf(det.bbox);
       const dt = timestampSec - tr.lastTimestampSec;
-      if (dt > 0.05) {
+      if (dt > 0.05 && dt <= 3.0) {
         const newVx = (c.x - tr.lastCenterX) / dt;
         const newVy = (c.y - tr.lastCenterY) / dt;
-        tr.vx = tr.vx * 0.3 + newVx * 0.7;
-        tr.vy = tr.vy * 0.3 + newVy * 0.7;
+        if (!tr.hasVelocity) {
+          tr.vx = newVx;
+          tr.vy = newVy;
+          tr.hasVelocity = true;
+        } else {
+          tr.vx = tr.vx * 0.3 + newVx * 0.7;
+          tr.vy = tr.vy * 0.3 + newVy * 0.7;
+        }
+      } else {
+        tr.vx = 0;
+        tr.vy = 0;
+        tr.hasVelocity = false;
       }
 
       tr.lastBbox = det.bbox;
@@ -119,7 +155,7 @@ export class MultiObjectTracker {
         frameIndex,
         timestampSec,
         trackId: tr.trackId,
-        objectClass: tr.objectClass,
+        objectClass: det.objectClass,
         confidence: det.confidence,
         bbox: det.bbox,
         centerX: c.x,
@@ -142,6 +178,7 @@ export class MultiObjectTracker {
         lastCenterY: c.y,
         vx: 0,
         vy: 0,
+        hasVelocity: false,
         lastTimestampSec: timestampSec,
         lastFrameIndex: frameIndex,
         missedFrames: 0,
@@ -167,4 +204,62 @@ export class MultiObjectTracker {
 
     return assigned;
   }
+}
+
+export interface InterpolatedTrackPoint extends TrackedDetection {
+  isInterpolated: boolean;
+}
+
+/**
+ * Generates linearly interpolated intermediate points between real same-track detections
+ * strictly for smooth visualization (NEVER counted as fresh Gemini detections or used for raw speed).
+ */
+export function interpolateTrackBetweenSamples(
+  detections: TrackedDetection[],
+  maxGapSec = 3.0,
+  subdivisions = 1
+): InterpolatedTrackPoint[] {
+  if (subdivisions <= 0) {
+    return detections.map((d) => ({ ...d, isInterpolated: false }));
+  }
+  const byTrack = new Map<number, TrackedDetection[]>();
+  for (const d of detections) {
+    const arr = byTrack.get(d.trackId) || [];
+    arr.push(d);
+    byTrack.set(d.trackId, arr);
+  }
+  const out: InterpolatedTrackPoint[] = [];
+  for (const list of byTrack.values()) {
+    list.sort((a, b) => a.timestampSec - b.timestampSec);
+    for (let i = 0; i < list.length; i++) {
+      const cur = list[i];
+      out.push({ ...cur, isInterpolated: false });
+      const next = list[i + 1];
+      if (!next || next.objectClass !== cur.objectClass) continue;
+      const dt = next.timestampSec - cur.timestampSec;
+      if (dt <= 0.25 || dt > maxGapSec) continue;
+      for (let s = 1; s <= subdivisions; s++) {
+        const t = s / (subdivisions + 1);
+        const bbox: BoundingBox = {
+          ymin: Number((cur.bbox.ymin + (next.bbox.ymin - cur.bbox.ymin) * t).toFixed(4)),
+          xmin: Number((cur.bbox.xmin + (next.bbox.xmin - cur.bbox.xmin) * t).toFixed(4)),
+          ymax: Number((cur.bbox.ymax + (next.bbox.ymax - cur.bbox.ymax) * t).toFixed(4)),
+          xmax: Number((cur.bbox.xmax + (next.bbox.xmax - cur.bbox.xmax) * t).toFixed(4)),
+        };
+        out.push({
+          frameIndex: cur.frameIndex,
+          timestampSec: Number((cur.timestampSec + dt * t).toFixed(2)),
+          trackId: cur.trackId,
+          objectClass: cur.objectClass,
+          confidence: Number((Math.min(cur.confidence, next.confidence) * 0.85).toFixed(3)),
+          bbox,
+          centerX: Number(((bbox.xmin + bbox.xmax) / 2).toFixed(4)),
+          centerY: Number(((bbox.ymin + bbox.ymax) / 2).toFixed(4)),
+          sourceLabel: 'estimated_interpolation',
+          isInterpolated: true,
+        });
+      }
+    }
+  }
+  return out.sort((a, b) => a.timestampSec - b.timestampSec || a.trackId - b.trackId);
 }

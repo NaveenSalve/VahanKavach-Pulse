@@ -19,7 +19,7 @@ interface SpeedAnalysisChartProps {
 const CAL_MODE_LABELS: Record<string, string> = {
   homography_4pt: '4-PT HOMOGRAPHY',
   linear_2pt: '2-PT REF',
-  uncalibrated: 'UNCALIBRATED',
+  uncalibrated: 'CALIBRATION REQUIRED',
 };
 
 const CONF_BADGE_CLASSES: Record<string, string> = {
@@ -147,7 +147,8 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
             <p className="text-[10px] text-amber-200/85 mb-1 leading-snug">
               {isDemoMode
                 ? 'Uncalibrated scenario — showing displacement (px/s). Toggle "Calibrated (km/h)" to simulate road-plane speed.'
-                : 'Uncalibrated camera — physical km/h requires 4-point road-plane or 2-point reference calibration.'}
+                : metrics?.calibrationStatusReason ||
+                  'CALIBRATION REQUIRED — physical km/h requires 4-point road-plane or 2-point reference calibration.'}
             </p>
           )}
           <div className="h-[138px] w-full">

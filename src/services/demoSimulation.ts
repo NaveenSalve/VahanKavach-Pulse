@@ -22,13 +22,18 @@ export const DEMO_FRAME_H = 540;
 export const DEMO_DURATION_SEC = 36;
 export const DEMO_DT_SEC = 0.25;
 
-export type DemoScenarioId = 'junction_uncalibrated' | 'highway_calibrated' | 'side_blind_zone';
+export type DemoScenarioId =
+  | 'junction_uncalibrated'
+  | 'highway_calibrated'
+  | 'junction_crash_sim'
+  | 'pov_crash_sim'
+  | 'side_blind_zone';
 
 export interface DemoScenarioMeta {
   id: DemoScenarioId;
   label: string;
   cameraMode: 'roadside' | 'in_vehicle';
-  cameraView: 'junction_cctv' | 'highway_cctv' | 'side_left';
+  cameraView: 'junction_cctv' | 'highway_cctv' | 'side_left' | 'dashcam_front';
   calibrated: boolean;
   speedLimitKmh: number;
   description: string;
@@ -51,7 +56,25 @@ export const DEMO_SCENARIOS: DemoScenarioMeta[] = [
     cameraView: 'highway_cctv',
     calibrated: true,
     speedLimitKmh: 60,
-    description: 'Simulated 20m reference calibration showing live km/h speed graph, dashed limit line, and overspeed events.',
+    description: 'Simulated 4-point road-plane calibration showing live km/h speed graph, dashed limit line, and overspeed events.',
+  },
+  {
+    id: 'junction_crash_sim',
+    label: 'Roadside — T-Junction Two-Wheeler Crash & Rescue',
+    cameraMode: 'roadside',
+    cameraView: 'junction_cctv',
+    calibrated: true,
+    speedLimitKmh: 50,
+    description: 'Simulated T-junction scooter collision around 00:08 with fallen bike, bystander rescue convergence, and incident candidate.',
+  },
+  {
+    id: 'pov_crash_sim',
+    label: 'In-Vehicle — Motorcycle POV Dashcam Crash',
+    cameraMode: 'in_vehicle',
+    cameraView: 'dashcam_front',
+    calibrated: true,
+    speedLimitKmh: 60,
+    description: 'Simulated rider POV corridor with lane weaving, cross-traffic car conflict at 00:14, fallen motorcycle, and rescue alert.',
   },
   {
     id: 'side_blind_zone',
@@ -60,7 +83,7 @@ export const DEMO_SCENARIOS: DemoScenarioMeta[] = [
     cameraView: 'side_left',
     calibrated: false,
     speedLimitKmh: 60,
-    description: 'Side-mounted camera simulation where vehicles enter the configured left blind-zone polygon live.',
+    description: 'Side-mounted camera simulation where vehicles enter the configured left blind-zone polygon with dwell warnings.',
   },
 ];
 
@@ -134,6 +157,7 @@ export interface DemoSnapshot {
   incidents: IncidentRecord[];
   heatmap: HeatmapData;
   blindZonePolygon: Array<{ x: number; y: number }> | null;
+  impactEvent: { x: number; y: number; timestampSec: number; label: string } | null;
   syntheticSession: AnalysisSession;
   isCalibratedScenario: boolean;
 }
@@ -208,9 +232,48 @@ function buildSideBlindZoneRoster(): DemoObjectSpec[] {
   ];
 }
 
+function buildJunctionCrashRoster(): DemoObjectSpec[] {
+  return [
+    // Two scooters approaching T-junction and colliding at t=8s around (0.48, 0.56)
+    { trackId: 801, objectClass: 'motorcycle', startTimeSec: 0, endTimeSec: 8, startX: 0.16, startY: 0.34, endX: 0.47, endY: 0.56, widthNorm: 0.052, heightNorm: 0.092, baseConfidence: 0.93, label: 'Scooter 801' },
+    { trackId: 802, objectClass: 'motorcycle', startTimeSec: 1, endTimeSec: 8, startX: 0.72, startY: 0.76, endX: 0.49, endY: 0.56, widthNorm: 0.052, heightNorm: 0.092, baseConfidence: 0.92, label: 'Scooter 802' },
+    // Fallen scooter remains on asphalt (stationary post-impact)
+    { trackId: 803, objectClass: 'motorcycle', startTimeSec: 8, endTimeSec: 36, startX: 0.48, startY: 0.56, endX: 0.48, endY: 0.56, widthNorm: 0.072, heightNorm: 0.068, baseConfidence: 0.91, label: 'Fallen Bike 803' },
+    // Bystanders rushing in from sidewalks to help
+    { trackId: 804, objectClass: 'person', startTimeSec: 10, endTimeSec: 36, startX: 0.18, startY: 0.76, endX: 0.43, endY: 0.58, widthNorm: 0.032, heightNorm: 0.096, baseConfidence: 0.89, label: 'Rescuer 804' },
+    { trackId: 805, objectClass: 'person', startTimeSec: 11, endTimeSec: 36, startX: 0.76, startY: 0.42, endX: 0.54, endY: 0.55, widthNorm: 0.032, heightNorm: 0.095, baseConfidence: 0.9, label: 'Rescuer 805' },
+    { trackId: 806, objectClass: 'person', startTimeSec: 14, endTimeSec: 36, startX: 0.62, startY: 0.82, endX: 0.51, endY: 0.61, widthNorm: 0.032, heightNorm: 0.094, baseConfidence: 0.88, label: 'Helper 806' },
+    // Passing vehicles on roadway
+    { trackId: 807, objectClass: 'car', startTimeSec: 0, endTimeSec: 12, startX: 0.94, startY: 0.44, endX: 0.06, endY: 0.38, widthNorm: 0.095, heightNorm: 0.11, baseConfidence: 0.92, label: 'Car 807' },
+    { trackId: 808, objectClass: 'truck', startTimeSec: 15, endTimeSec: 30, startX: 0.94, startY: 0.34, endX: 0.10, endY: 0.32, widthNorm: 0.135, heightNorm: 0.135, baseConfidence: 0.91, label: 'Truck 808' },
+    { trackId: 809, objectClass: 'car', startTimeSec: 21, endTimeSec: 35, startX: 0.12, startY: 0.80, endX: 0.88, endY: 0.76, widthNorm: 0.098, heightNorm: 0.112, baseConfidence: 0.9, label: 'Car 809' },
+  ];
+}
+
+function buildPovCrashRoster(): DemoObjectSpec[] {
+  return [
+    // Lead bike weaving ahead down center corridor
+    { trackId: 901, objectClass: 'motorcycle', startTimeSec: 0, endTimeSec: 14, startX: 0.52, startY: 0.44, endX: 0.50, endY: 0.52, widthNorm: 0.056, heightNorm: 0.115, baseConfidence: 0.92, curveAmp: 0.06, label: 'Lead Bike 901' },
+    // Cross-traffic white car turning across lanes right at t=14s
+    { trackId: 902, objectClass: 'car', startTimeSec: 9, endTimeSec: 22, startX: 0.86, startY: 0.50, endX: 0.52, endY: 0.50, widthNorm: 0.13, heightNorm: 0.115, baseConfidence: 0.94, label: 'Cross Car 902' },
+    // Left-lane car passing earlier
+    { trackId: 903, objectClass: 'car', startTimeSec: 1, endTimeSec: 12, startX: 0.22, startY: 0.72, endX: 0.30, endY: 0.36, widthNorm: 0.12, heightNorm: 0.125, baseConfidence: 0.9, label: 'Car 903' },
+    // Bus on right lane earlier
+    { trackId: 904, objectClass: 'bus', startTimeSec: 2, endTimeSec: 11, startX: 0.84, startY: 0.58, endX: 0.78, endY: 0.34, widthNorm: 0.17, heightNorm: 0.17, baseConfidence: 0.93, label: 'Bus 904' },
+    // Fallen bike post-impact
+    { trackId: 905, objectClass: 'motorcycle', startTimeSec: 14, endTimeSec: 36, startX: 0.47, startY: 0.57, endX: 0.47, endY: 0.57, widthNorm: 0.095, heightNorm: 0.085, baseConfidence: 0.93, label: 'Fallen Bike 905' },
+    // Rider standing & helpers arriving
+    { trackId: 906, objectClass: 'person', startTimeSec: 15, endTimeSec: 36, startX: 0.62, startY: 0.56, endX: 0.54, endY: 0.56, widthNorm: 0.038, heightNorm: 0.125, baseConfidence: 0.9, label: 'Rider 906' },
+    { trackId: 907, objectClass: 'person', startTimeSec: 18, endTimeSec: 36, startX: 0.80, startY: 0.74, endX: 0.56, endY: 0.60, widthNorm: 0.038, heightNorm: 0.125, baseConfidence: 0.89, label: 'Helper 907' },
+    { trackId: 908, objectClass: 'car', startTimeSec: 15, endTimeSec: 36, startX: 0.24, startY: 0.64, endX: 0.24, endY: 0.64, widthNorm: 0.125, heightNorm: 0.12, baseConfidence: 0.91, label: 'Stopped Car 908' },
+  ];
+}
+
 const ROSTERS: Record<DemoScenarioId, DemoObjectSpec[]> = {
   junction_uncalibrated: buildJunctionRoster(DEMO_SEED),
   highway_calibrated: buildHighwayRoster(),
+  junction_crash_sim: buildJunctionCrashRoster(),
+  pov_crash_sim: buildPovCrashRoster(),
   side_blind_zone: buildSideBlindZoneRoster(),
 };
 
@@ -705,6 +768,98 @@ export function computeDemoSnapshot(params: {
     }
   }
 
+  // Explicit crash/rescue incident events for crash simulation scenarios
+  let impactEvent: DemoSnapshot['impactEvent'] = null;
+  if (scenarioId === 'junction_crash_sim') {
+    if (clampedT >= 8 && startT <= 8) {
+      impactEvent = { x: 0.48, y: 0.56, timestampSec: 8, label: 'COLLISION IMPACT — SCOOTER #801 & #802' };
+      const id = 'demo_jcrash_impact';
+      const rev = reviews[id];
+      events.push({
+        id,
+        sessionId: 'DEMO-JUNCTION_CRASH_SIM',
+        category: 'incident_candidate',
+        severity: 'high',
+        timestampSec: 8,
+        title: 'Candidate Incident — Two-Wheeler Collision & Fallen Scooter',
+        reason: '[SIMULATED] Scooters #801 and #802 intersected at T-junction center with sudden stop. Review evidence and confirm before SOS.',
+        involvedTrackIds: [801, 802, 803],
+        measurements: { impactSpeedKmh: 44.2, zone: 'T-Junction Center' },
+        ruleStatus: 'Simulated Collision Cue',
+        confidence: 0.93,
+        evidenceUrl: buildDemoEvidenceSvg('Two-Wheeler Collision (Sim)', 8, 'high', [801, 802]),
+        reviewStatus: rev?.status || 'pending',
+        reviewNote: rev?.note || null,
+        createdAt: new Date(DEMO_SEED + 8000).toISOString(),
+      });
+    }
+    if (clampedT >= 12 && startT <= 12) {
+      const id = 'demo_jcrash_rescue';
+      const rev = reviews[id];
+      events.push({
+        id,
+        sessionId: 'DEMO-JUNCTION_CRASH_SIM',
+        category: 'incident_candidate',
+        severity: 'high',
+        timestampSec: 12,
+        title: 'Candidate Incident — Roadside Rescue / Bystanders Assisting',
+        reason: '[SIMULATED] Pedestrians #804 and #805 converged on fallen scooter #803 on active roadway.',
+        involvedTrackIds: [803, 804, 805],
+        measurements: { bystandersCount: 2, dwellSec: 4.0 },
+        ruleStatus: 'Simulated Rescue Cue',
+        confidence: 0.9,
+        evidenceUrl: buildDemoEvidenceSvg('Roadside Rescue (Sim)', 12, 'high', [803, 804, 805]),
+        reviewStatus: rev?.status || 'pending',
+        reviewNote: rev?.note || null,
+        createdAt: new Date(DEMO_SEED + 12000).toISOString(),
+      });
+    }
+  } else if (scenarioId === 'pov_crash_sim') {
+    if (clampedT >= 14 && startT <= 14) {
+      impactEvent = { x: 0.49, y: 0.54, timestampSec: 14, label: 'POV COLLISION — CROSS CAR #902 & BIKE #901' };
+      const id = 'demo_pov_impact';
+      const rev = reviews[id];
+      events.push({
+        id,
+        sessionId: 'DEMO-POV_CRASH_SIM',
+        category: 'incident_candidate',
+        severity: 'high',
+        timestampSec: 14,
+        title: 'Candidate Incident — Cross-Traffic Impact Ahead (POV)',
+        reason: '[SIMULATED] White car #902 crossed in front of motorcycle #901 causing fallen vehicle #905.',
+        involvedTrackIds: [901, 902, 905],
+        measurements: { closingSpeedKmh: 52.8, cameraView: 'dashcam_front' },
+        ruleStatus: 'Simulated POV Collision Cue',
+        confidence: 0.94,
+        evidenceUrl: buildDemoEvidenceSvg('POV Cross-Traffic Crash (Sim)', 14, 'high', [901, 902]),
+        reviewStatus: rev?.status || 'pending',
+        reviewNote: rev?.note || null,
+        createdAt: new Date(DEMO_SEED + 14000).toISOString(),
+      });
+    }
+    if (clampedT >= 18 && startT <= 18) {
+      const id = 'demo_pov_rescue';
+      const rev = reviews[id];
+      events.push({
+        id,
+        sessionId: 'DEMO-POV_CRASH_SIM',
+        category: 'incident_candidate',
+        severity: 'medium',
+        timestampSec: 18,
+        title: 'Candidate Incident — Stopped Traffic & Rider Rescue',
+        reason: '[SIMULATED] Rider #906 and helper #907 clearing fallen bike #905 while car #908 stopped.',
+        involvedTrackIds: [905, 906, 907, 908],
+        measurements: { stoppedVehicles: 1, bystandersCount: 2 },
+        ruleStatus: 'Simulated Rescue Cue',
+        confidence: 0.89,
+        evidenceUrl: buildDemoEvidenceSvg('POV Rescue Aftermath (Sim)', 18, 'medium', [905, 906]),
+        reviewStatus: rev?.status || 'pending',
+        reviewNote: rev?.note || null,
+        createdAt: new Date(DEMO_SEED + 18000).toISOString(),
+      });
+    }
+  }
+
   events.sort((a, b) => b.timestampSec - a.timestampSec);
 
   const incidents: IncidentRecord[] = events
@@ -941,6 +1096,7 @@ export function computeDemoSnapshot(params: {
     incidents,
     heatmap: buildDemoHeatmap(allTrackedPoints, heatmapCategory),
     blindZonePolygon,
+    impactEvent,
     syntheticSession,
     isCalibratedScenario: isCalibrated,
   };

@@ -48,6 +48,12 @@ export const api = {
     return handleJson<VideoFileRecord[]>(await fetch('/api/videos'));
   },
 
+  async importDefaultVideos(): Promise<{ imported: number; skipped: number; videos: VideoFileRecord[] }> {
+    return handleJson<{ imported: number; skipped: number; videos: VideoFileRecord[] }>(
+      await fetch('/api/videos/import-defaults', { method: 'POST' })
+    );
+  },
+
   async uploadVideo(file: File, onProgress?: (pct: number) => void): Promise<VideoFileRecord> {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();

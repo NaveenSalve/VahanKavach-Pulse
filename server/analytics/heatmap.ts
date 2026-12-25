@@ -20,14 +20,20 @@ export function buildTrajectoryHeatmap(
   gridWidth = 64,
   gridHeight = 36
 ): HeatmapData {
-  const filtered =
+  const filtered = (
     !category || category === 'all'
       ? points
       : category === 'heavy'
       ? points.filter((p) => p.objectClass === 'bus' || p.objectClass === 'truck')
       : category === 'two_wheelers'
       ? points.filter((p) => p.objectClass === 'motorcycle' || p.objectClass === 'bicycle')
-      : points.filter((p) => p.objectClass === category);
+      : points.filter((p) => p.objectClass === category)
+  ).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1);
+
+  const uniqueTracks = new Set<number>();
+  for (const pt of filtered) {
+    if (pt.trackId !== undefined) uniqueTracks.add(pt.trackId);
+  }
 
   const grid = new Array<number>(gridWidth * gridHeight).fill(0);
   const radius = 4;
@@ -35,8 +41,8 @@ export function buildTrajectoryHeatmap(
   const twoSigmaSq = 2 * sigma * sigma;
 
   for (const pt of filtered) {
-    const gx = Math.round(Math.max(0, Math.min(1, pt.x)) * (gridWidth - 1));
-    const gy = Math.round(Math.max(0, Math.min(1, pt.y)) * (gridHeight - 1));
+    const gx = Math.round(pt.x * (gridWidth - 1));
+    const gy = Math.round(pt.y * (gridHeight - 1));
     for (let dy = -radius; dy <= radius; dy++) {
       const ny = gy + dy;
       if (ny < 0 || ny >= gridHeight) continue;
@@ -107,6 +113,7 @@ export function buildTrajectoryHeatmap(
     gridHeight,
     maxValue: Number(maxValue.toFixed(3)),
     pointCount: filtered.length,
+    trackCount: uniqueTracks.size,
     values: normalized,
     flowVectors,
     referenceFrameUrl,

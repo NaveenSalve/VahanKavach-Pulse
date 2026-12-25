@@ -219,6 +219,26 @@ export function VideoAnalysisPlayer({
     }
 
     const activeDets = bestBucket[1];
+    // Soften boxes when playback is far from the nearest sampled frame so stale overlays don't look frozen/wrong
+    const isSynced = minDiff <= 1.6;
+    const boxAlpha = isSynced ? 1 : Math.max(0.28, 1 - (minDiff - 1.6) * 0.28);
+
+    // Check if the current sampled frame contains a real visual incident cue
+    const activeCue = events.find(
+      (ev) =>
+        ev.category === 'incident_candidate' &&
+        Math.abs(ev.timestampSec - bestBucket[0]) <= 0.4 &&
+        ev.ruleStatus === 'Visual Frame Incident Cue'
+    );
+    if (activeCue && isSynced) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([10, 6]);
+      ctx.strokeRect(offsetX + 3, offsetY + 3, width - 6, height - 6);
+      ctx.restore();
+    }
+
     for (const det of activeDets) {
       const color = CLASS_COLORS[det.objectClass] || '#38bdf8';
       const x = px(det.bbox.xmin);
@@ -227,36 +247,41 @@ export function VideoAnalysisPlayer({
       const h = (det.bbox.ymax - det.bbox.ymin) * height;
 
       ctx.save();
+      ctx.globalAlpha = boxAlpha;
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = isSynced ? 2.5 : 1.75;
+      if (!isSynced) ctx.setLineDash([5, 4]);
       ctx.shadowColor = color;
-      ctx.shadowBlur = 6;
+      ctx.shadowBlur = isSynced ? 6 : 0;
       ctx.strokeRect(x, y, w, h);
       ctx.shadowBlur = 0;
+      ctx.setLineDash([]);
 
       // Subtle fill tint inside box
       ctx.fillStyle = `${color}18`;
       ctx.fillRect(x, y, w, h);
 
-      // Label tag
+      // Label tag (use concise source hint for fallen bikes/vehicles when relevant)
+      const isFallen = det.sourceLabel && /\bfallen\b/i.test(det.sourceLabel);
       const speedText =
         session.isCalibrated && det.speedKmh !== null ? ` · ${det.speedKmh.toFixed(0)} km/h` : '';
-      const label = `${CLASS_LABELS[det.objectClass]} ID: ${String(det.trackId).padStart(2, '0')} (${Math.round(
+      const label = `${isFallen ? 'Fallen ' : ''}${CLASS_LABELS[det.objectClass]} #${String(det.trackId).padStart(2, '0')} (${Math.round(
         det.confidence * 100
       )}%)${speedText}`;
-      ctx.font = '600 11.5px "DM Sans", sans-serif';
+      ctx.font = '600 11px "DM Sans", sans-serif';
       const metrics = ctx.measureText(label);
-      const tagW = metrics.width + 12;
-      const tagH = 20;
+      const tagW = metrics.width + 10;
+      const tagH = 19;
       const tagY = Math.max(offsetY, y - tagH);
 
-      ctx.fillStyle = color;
+      ctx.fillStyle = isFallen ? '#ef4444' : color;
       ctx.fillRect(x, tagY, tagW, tagH);
-      ctx.fillStyle = det.objectClass === 'bus' || det.objectClass === 'person' ? '#04101f' : '#ffffff';
-      ctx.fillText(label, x + 6, tagY + 14);
+      ctx.fillStyle =
+        !isFallen && (det.objectClass === 'bus' || det.objectClass === 'person') ? '#04101f' : '#ffffff';
+      ctx.fillText(label, x + 5, tagY + 13.5);
       ctx.restore();
     }
-  }, [currentTime, frameBuckets, session, showOverlay, canvasSize, videoNaturalSize]);
+  }, [currentTime, frameBuckets, events, session, showOverlay, canvasSize, videoNaturalSize]);
 
   // Keep canvas internal resolution crisp relative to video wrapper
   useEffect(() => {
@@ -369,7 +394,7 @@ export function VideoAnalysisPlayer({
       </div>
 
       {/* Video Stage */}
-      <div className="relative flex-1 min-h-[290px] bg-[#020814] flex items-center justify-center overflow-hidden">
+      <div className="relative flex-1 min-h-[300px] max-h-[460px] bg-[#020814] flex items-center justify-center overflow-hidden">
         {!videoUrl ? (
           <div className="flex flex-col items-center justify-center text-center px-6 py-10 max-w-md">
             <div className="w-14 h-14 rounded-xl bg-sky-500/15 border border-sky-400/40 flex items-center justify-center mb-4">
@@ -411,7 +436,7 @@ export function VideoAnalysisPlayer({
               onPause={() => setIsPlaying(false)}
               onEnded={() => setIsPlaying(false)}
               onClick={togglePlay}
-              className="w-full h-full object-contain bg-black cursor-pointer"
+              className="w-full h-full max-h-[460px] object-contain bg-black cursor-pointer"
             />
             <canvas
               ref={canvasRef}
@@ -431,6 +456,41 @@ export function VideoAnalysisPlayer({
                   : `Risk Level: ${overallRisk.charAt(0).toUpperCase() + overallRisk.slice(1)}`}
               </span>
             </div>
+
+            {/* Top-right Analyzed Frame Sync Indicator */}
+            {frameBuckets.length > 0 && showOverlay && (() => {
+              let best = frameBuckets[0];
+              let minD = Math.abs(best[0] - currentTime);
+              for (const b of frameBuckets) {
+                const d = Math.abs(b[0] - currentTime);
+                if (d < minD) {
+                  minD = d;
+                  best = b;
+                }
+              }
+              const synced = minD <= 1.6;
+              const counts: Partial<Record<ObjectClass, number>> = {};
+              for (const det of best[1]) {
+                counts[det.objectClass] = (counts[det.objectClass] || 0) + 1;
+              }
+              const summary = (Object.entries(counts) as Array<[ObjectClass, number]>)
+                .map(([cls, n]) => `${CLASS_LABELS[cls]}:${n}`)
+                .join(' · ');
+              return (
+                <button
+                  type="button"
+                  onClick={() => handleSeek(best[0])}
+                  title="Jump directly to this analyzed frame timestamp"
+                  className={`absolute top-3 right-3 px-2.5 py-1 rounded-lg border text-[11px] font-mono backdrop-blur-sm transition-colors ${
+                    synced
+                      ? 'bg-[#041126]/85 border-cyan-500/55 text-cyan-200 hover:bg-[#082046]'
+                      : 'bg-amber-950/80 border-amber-500/55 text-amber-200 hover:bg-amber-900/80'
+                  }`}
+                >
+                  {synced ? '● ' : '○ '}Frame {formatMmSs(best[0])} ({summary || '0'})
+                </button>
+              );
+            })()}
 
             {/* Processing overlay progress */}
             {(session?.status === 'queued' || session?.status === 'processing') && (

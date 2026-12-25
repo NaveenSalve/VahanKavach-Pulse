@@ -5,13 +5,15 @@ import express, { type Request, type Response } from 'express';
 import multer from 'multer';
 import {
   ALLOWED_EXTENSIONS,
-  ALLOWED_MIME_TYPES,
+  isAllowedMimeType,
+  MAX_SAMPLE_FRAMES,
   MAX_UPLOAD_BYTES,
   MAX_UPLOAD_MB,
   PATHS,
   resolveConfinedPath,
   resolveSafeNestedPath,
 } from '../config.ts';
+import { validateCalibration } from '../analytics/speed.ts';
 import {
   getDb,
   mapConfigRow,
@@ -25,6 +27,7 @@ import { deleteFileIfExists, extractFrameJpeg, hasSufficientDiskSpace, probeVide
 import { buildTrajectoryHeatmap } from '../analytics/heatmap.ts';
 import { computeSessionMetrics } from '../services/metrics.ts';
 import { runAnalysisPipeline } from '../services/pipeline.ts';
+import { seedDefaultVideos } from '../services/defaultLibrary.ts';
 import {
   buildReportPayload,
   generateCsvReport,
@@ -70,11 +73,11 @@ const upload = multer({
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     if (!ALLOWED_EXTENSIONS.has(ext)) {
-      cb(new Error('Unsupported video format. Allowed formats: MP4, AVI, MOV.'));
+      cb(new Error('Unsupported video format. Allowed formats: MP4, AVI, MOV, M4V, WEBM, MKV.'));
       return;
     }
-    if (file.mimetype && !ALLOWED_MIME_TYPES.has(file.mimetype.toLowerCase())) {
-      cb(new Error(`Unsupported MIME type (${file.mimetype}). Allowed formats: MP4, AVI, MOV.`));
+    if (!isAllowedMimeType(file.mimetype)) {
+      cb(new Error(`Unsupported MIME type (${file.mimetype}). Allowed formats: MP4, AVI, MOV, M4V, WEBM, MKV.`));
       return;
     }
     cb(null, true);
@@ -88,8 +91,22 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
     engine: 'FFmpeg + Gemini Vision (gemini-3.5-flash-lite) + IoU Tracker',
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     maxUploadMb: MAX_UPLOAD_MB,
-    allowedFormats: ['MP4', 'AVI', 'MOV'],
+    allowedFormats: ['MP4', 'AVI', 'MOV', 'M4V', 'WEBM', 'MKV'],
   });
+});
+
+// 1b. Import / restore bundled default offline videos into local server storage & SQLite
+apiRouter.post('/videos/import-defaults', async (_req: Request, res: Response) => {
+  try {
+    const summary = await seedDefaultVideos();
+    const db = getDb();
+    const rows = db
+      .prepare('SELECT * FROM video_files ORDER BY created_at DESC LIMIT 30')
+      .all() as Array<Record<string, unknown>>;
+    res.json({ ...summary, videos: rows.map(mapVideoRow) });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to import default videos.' });
+  }
 });
 
 // 2. Upload & validate video with ffprobe
@@ -150,6 +167,11 @@ apiRouter.post('/videos/upload', (req: Request, res: Response) => {
         thumbFile,
         nowIso
       );
+      try {
+        db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+      } catch {
+        // non-critical
+      }
 
       const row = db
         .prepare('SELECT * FROM video_files WHERE id = ?')
@@ -333,7 +355,7 @@ apiRouter.post('/analysis/start', (req: Request, res: Response) => {
     body.cameraView && validViews.has(body.cameraView) ? body.cameraView : defaultView;
 
   const speedLimitKmh = Math.max(10, Math.min(200, Number(body.speedLimitKmh || 60)));
-  const sampleFrames = Math.max(3, Math.min(16, Math.round(Number(body.sampleFrames || 8))));
+  const sampleFrames = Math.max(3, Math.min(MAX_SAMPLE_FRAMES, Math.round(Number(body.sampleFrames || 8))));
 
   const clampPt = (p?: { x?: number; y?: number }, fallback = { x: 0, y: 0 }) => ({
     x: Math.max(0, Math.min(1, Number.isFinite(Number(p?.x)) ? Number(p?.x) : fallback.x)),
@@ -350,9 +372,16 @@ apiRouter.post('/analysis/start', (req: Request, res: Response) => {
     ? Math.max(1, Math.min(500, Number(body.calibration.lengthMeters)))
     : undefined;
 
+  const requestedMode =
+    body.calibration?.mode === 'homography_4pt' || body.calibration?.mode === 'linear_2pt'
+      ? body.calibration.mode
+      : quadPoints
+      ? 'homography_4pt'
+      : 'linear_2pt';
+
   const calibration: CalibrationConfig = {
     enabled: Boolean(body.calibration?.enabled),
-    mode: quadPoints ? 'homography_4pt' : 'linear_2pt',
+    mode: requestedMode,
     pointA: clampPt(body.calibration?.pointA, { x: 0.25, y: 0.7 }),
     pointB: clampPt(body.calibration?.pointB, { x: 0.75, y: 0.7 }),
     distanceMeters: Math.max(1, Math.min(500, Number(body.calibration?.distanceMeters || 10))),
@@ -360,6 +389,18 @@ apiRouter.post('/analysis/start', (req: Request, res: Response) => {
     widthMeters,
     lengthMeters,
   };
+
+  if (calibration.enabled) {
+    const check = validateCalibration(
+      calibration,
+      Number(videoRow.width || 960),
+      Number(videoRow.height || 540)
+    );
+    if (!check.valid) {
+      res.status(400).json({ error: check.reason });
+      return;
+    }
+  }
 
   const crossingLine: CrossingLineConfig = {
     enabled: Boolean(body.crossingLine?.enabled),
@@ -522,8 +563,15 @@ apiRouter.get('/analysis/:sessionId/heatmap', (req: Request, res: Response) => {
   const category = String(req.query.category || 'all');
 
   const sessionRow = db
-    .prepare('SELECT reference_frame_path FROM analysis_sessions WHERE id = ?')
-    .get(sessionId) as { reference_frame_path?: string | null } | undefined;
+    .prepare(
+      `SELECT s.reference_frame_path, v.width AS ref_width, v.height AS ref_height
+       FROM analysis_sessions s
+       JOIN video_files v ON v.id = s.video_id
+       WHERE s.id = ?`
+    )
+    .get(sessionId) as
+    | { reference_frame_path?: string | null; ref_width?: number; ref_height?: number }
+    | undefined;
   if (!sessionRow) {
     res.status(404).json({ error: 'Analysis session not found.' });
     return;
@@ -551,7 +599,12 @@ apiRouter.get('/analysis/:sessionId/heatmap', (req: Request, res: Response) => {
     ? `/api/media/frames/${sessionRow.reference_frame_path}`
     : null;
 
-  res.json(buildTrajectoryHeatmap(sessionId, pts, category, refUrl));
+  const payload = buildTrajectoryHeatmap(sessionId, pts, category, refUrl);
+  res.json({
+    ...payload,
+    referenceWidth: Number(sessionRow.ref_width || 0) || undefined,
+    referenceHeight: Number(sessionRow.ref_height || 0) || undefined,
+  });
 });
 
 // 16. Review an event (and sync matching incident if promoted)

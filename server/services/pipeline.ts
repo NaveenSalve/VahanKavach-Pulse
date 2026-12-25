@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { PATHS, resolveConfinedPath, resolveSafeNestedPath } from '../config.ts';
+import { MAX_SAMPLE_FRAMES, PATHS, resolveConfinedPath, resolveSafeNestedPath } from '../config.ts';
 import { getDb, mapConfigRow, mapEventRow, mapVideoRow } from '../database/db.ts';
 import { extractFrameJpeg } from '../vision/media.ts';
 import { detectObjectsInFrame } from '../vision/detector.ts';
 import { MultiObjectTracker, type TrackedDetection } from '../vision/tracker.ts';
-import { computeSpeeds, isCalibrationValid } from '../analytics/speed.ts';
+import { computeSpeeds, validateCalibration } from '../analytics/speed.ts';
 import { detectLineCrossings } from '../analytics/trajectory.ts';
 import { detectBlindZoneOccupancy, isBlindZoneSupported } from '../analytics/zones.ts';
 import { evaluateRiskEvents, type VisualIncidentCueInput } from '../analytics/riskEngine.ts';
@@ -85,7 +85,7 @@ function updateSessionState(
  * Computes evenly spaced timestamps across a video clip for responsive frame analysis.
  */
 function buildSampleTimestamps(durationSec: number, sampleFrames: number): number[] {
-  const count = Math.max(3, Math.min(16, Math.round(sampleFrames || 8)));
+  const count = Math.max(3, Math.min(MAX_SAMPLE_FRAMES, Math.round(sampleFrames || 8)));
   if (durationSec <= 1.2) {
     return [Number((durationSec * 0.25).toFixed(2)), Number((durationSec * 0.75).toFixed(2))];
   }
@@ -139,19 +139,20 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
 
   const limitations: string[] = [
     'Analysis runs on prerecorded video uploads, not a live CCTV stream.',
-    `Sampled frame inference (${Math.max(3, Math.min(16, config.sampleFrames || 8))} frames across ${video.durationSec}s) may miss brief sub-second events between samples.`,
+    `Sampled frame inference (${Math.max(3, Math.min(MAX_SAMPLE_FRAMES, config.sampleFrames || 8))} frames across ${video.durationSec}s) may miss brief sub-second events between samples.`,
     'Bounding-box overlap is never treated as a confirmed collision; operator review is required.',
     'Time-to-Collision (TTC) is unavailable without validated 3D camera geometry and depth.',
   ];
 
-  const validCal = isCalibrationValid(config.calibration, video.width, video.height);
+  const calValidation = validateCalibration(config.calibration, video.width, video.height);
+  const validCal = calValidation.valid;
   if (!validCal) {
     limitations.push(
-      'Uncalibrated mode: physical speed in km/h is unavailable. Only relative pixel displacement (px/s) is reported.'
+      `CALIBRATION REQUIRED: ${calValidation.reason} Only relative pixel displacement (px/s) is reported.`
     );
   } else {
     limitations.push(
-      `2-point planar calibration (${config.calibration.distanceMeters} m reference segment) assumes flat road plane and stationary camera angle; perspective foreshortening limits accuracy.`
+      `${calValidation.reason} Assumes flat road plane and stationary camera angle; perspective foreshortening limits accuracy.`
     );
   }
 
@@ -215,8 +216,8 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
       extractedFrames.length
     );
 
-    // Run independent frame detections with bounded concurrency (4) for much faster processing
-    const concurrency = Math.min(4, extractedFrames.length);
+    // Run independent frame detections with bounded concurrency (2) to stay polite to rate limits
+    const concurrency = Math.min(2, extractedFrames.length);
     let nextIdx = 0;
     let completedCount = 0;
 

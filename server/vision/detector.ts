@@ -106,11 +106,15 @@ export async function detectObjectsInFrame(
 
   const prompt = [
     `Analyze this single road traffic video frame (${cameraMode} mode, view: ${cameraView}).`,
-    `1) Detect up to 16 most prominent clearly visible road users (prioritize foreground/closest vehicles, buses, motorcycles, bicycles, and pedestrians).`,
+    `1) Detect up to 16 most prominent clearly visible road users strictly INSIDE the active video content area (IGNORE blurred/black letterbox bars at top/bottom or left/right edges).`,
     `   Allowed classes: "car", "motorcycle", "bus", "truck", "bicycle", "person".`,
-    `   - Return bounding boxes normalized on a 0 to 1000 scale as integer ymin, xmin, ymax, xmax.`,
+    `   - Return tight bounding boxes normalized on a 0 to 1000 scale as integer ymin, xmin, ymax, xmax.`,
     `   - Do not invent objects not visible in the frame.`,
-    `   - Scooters/motorbikes -> "motorcycle" (even if fallen sideways on the road). Auto-rickshaws/vans -> "car" with optional label.`,
+    `   - Classify accurately: cars/vans/SUVs/taxis/auto-rickshaws -> "car", buses -> "bus", trucks/pickups/cargo vans -> "truck", scooters/motorbikes/mopeds (including fallen sideways on the road) -> "motorcycle", pedal cycles -> "bicycle".`,
+    `   - IMPORTANT: Treat a moving rider seated ON a motorcycle/scooter/bicycle as ONE combined "motorcycle" (or "bicycle") box — do NOT emit a separate overlapping "person" box for the seated rider or pillion passenger!`,
+    `   - Only label "person" for actual pedestrians walking/standing off a vehicle, fallen riders lying on the road surface, or bystanders helping/rescuing.`,
+    `   - IMPORTANT for POV/dashcam videos: Do NOT detect the camera operator's own ego motorcycle handlebar, dashboard, tank, hands, or arm.`,
+    `   - Add a short descriptive "label" (e.g. "white sedan", "scooter", "fallen scooter", "city bus", "pickup truck", "pedestrian", "bystander helping").`,
     `   - Include realistic confidence between 0.45 and 0.99.`,
     `2) Check carefully for REAL visible road safety incident cues in this exact frame:`,
     `   - "fallen_vehicle": a motorcycle, scooter, bicycle, or vehicle lying on its side/overturned on the roadway.`,
@@ -121,76 +125,98 @@ export async function detectObjectsInFrame(
     `   Set incidentCue.detected = true ONLY if there is clear visual evidence of one of those cues in this frame.`,
   ].join('\n');
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
-  let interaction;
-  try {
-    interaction = await ai.interactions.create(
-      {
-        model: 'gemini-3.5-flash-lite',
-        input: [
-          {
-            type: 'image',
-            mime_type: 'image/jpeg',
-            data: base64Data,
+  let interaction: Awaited<ReturnType<typeof ai.interactions.create>> | null = null;
+  let lastErr: unknown = null;
+  const maxAttempts = 4;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35000);
+    try {
+      interaction = await ai.interactions.create(
+        {
+          model: 'gemini-3.5-flash-lite',
+          input: [
+            {
+              type: 'image',
+              mime_type: 'image/jpeg',
+              data: base64Data,
+            },
+            {
+              type: 'text',
+              text: prompt,
+            },
+          ],
+          generation_config: {
+            thinking_level: 'minimal',
           },
-          {
+          response_format: {
             type: 'text',
-            text: prompt,
-          },
-        ],
-        generation_config: {
-          thinking_level: 'minimal',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              detections: {
-                type: 'array',
-                items: {
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                detections: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      objectClass: {
+                        type: 'string',
+                        enum: ['car', 'motorcycle', 'bus', 'truck', 'bicycle', 'person'],
+                      },
+                      label: { type: 'string' },
+                      confidence: { type: 'number' },
+                      ymin: { type: 'number' },
+                      xmin: { type: 'number' },
+                      ymax: { type: 'number' },
+                      xmax: { type: 'number' },
+                    },
+                    required: ['objectClass', 'confidence', 'ymin', 'xmin', 'ymax', 'xmax'],
+                  },
+                },
+                incidentCue: {
                   type: 'object',
                   properties: {
-                    objectClass: {
+                    detected: { type: 'boolean' },
+                    cueType: {
                       type: 'string',
-                      enum: ['car', 'motorcycle', 'bus', 'truck', 'bicycle', 'person'],
+                      enum: ['fallen_vehicle', 'fallen_person', 'collision_impact', 'roadside_rescue', 'none'],
                     },
-                    label: { type: 'string' },
+                    severity: { type: 'string', enum: ['high', 'medium'] },
                     confidence: { type: 'number' },
-                    ymin: { type: 'number' },
-                    xmin: { type: 'number' },
-                    ymax: { type: 'number' },
-                    xmax: { type: 'number' },
+                    summary: { type: 'string' },
                   },
-                  required: ['objectClass', 'confidence', 'ymin', 'xmin', 'ymax', 'xmax'],
+                  required: ['detected', 'cueType', 'severity', 'confidence', 'summary'],
                 },
               },
-              incidentCue: {
-                type: 'object',
-                properties: {
-                  detected: { type: 'boolean' },
-                  cueType: {
-                    type: 'string',
-                    enum: ['fallen_vehicle', 'fallen_person', 'collision_impact', 'roadside_rescue', 'none'],
-                  },
-                  severity: { type: 'string', enum: ['high', 'medium'] },
-                  confidence: { type: 'number' },
-                  summary: { type: 'string' },
-                },
-                required: ['detected', 'cueType', 'severity', 'confidence', 'summary'],
-              },
+              required: ['detections', 'incidentCue'],
             },
-            required: ['detections', 'incidentCue'],
           },
+          store: false,
         },
-        store: false,
-      },
-      { signal: controller.signal }
-    );
-  } finally {
-    clearTimeout(timer);
+        { signal: controller.signal }
+      );
+      lastErr = null;
+      break;
+    } catch (err: unknown) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isRateLimit = /\b429\b|rate limit|quota|resource_exhausted/i.test(msg);
+      if (isRateLimit && attempt < maxAttempts) {
+        const match = msg.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i);
+        const waitSec = match ? Math.min(60, Math.ceil(Number(match[1])) + 2) : attempt * 15;
+        await new Promise((r) => setTimeout(r, waitSec * 1000));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (!interaction) {
+    throw lastErr instanceof Error ? lastErr : new Error('Object detection failed.');
   }
 
   const text = interaction.output_text?.trim();
@@ -232,11 +258,20 @@ export async function detectObjectsInFrame(
     const clampedConf = Number.isFinite(conf)
       ? Math.max(0.1, Math.min(0.99, conf > 1 ? conf / 100 : conf))
       : 0.6;
+    const cleanLabel = item.label ? String(item.label).slice(0, 40) : undefined;
+    if (
+      cleanLabel &&
+      /\b(ego|rider'?s?\s+(arm|hand|motorcycle|bike|handlebar|dashboard)|own\s+(motorcycle|bike|scooter)|camera\s+bike|dashboard|handlebar)\b/i.test(
+        cleanLabel
+      )
+    ) {
+      continue;
+    }
     detections.push({
       objectClass: cls,
       confidence: Number(clampedConf.toFixed(3)),
       bbox,
-      sourceLabel: item.label ? String(item.label).slice(0, 40) : undefined,
+      sourceLabel: cleanLabel,
     });
   }
 

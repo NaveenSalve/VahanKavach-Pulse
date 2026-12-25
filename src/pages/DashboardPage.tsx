@@ -319,6 +319,7 @@ export function DashboardPage({
                 simSpeed={demoSimSpeed}
                 activeObjects={demoSnapshot.activeObjects}
                 events={demoSnapshot.events}
+                impactEvent={demoSnapshot.impactEvent}
                 overallRisk={demoSnapshot.metrics.overallRiskLevel}
                 categoryFilter={heatmapCategory}
                 onTogglePlay={onDemoTogglePlay}

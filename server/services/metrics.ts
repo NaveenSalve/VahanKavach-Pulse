@@ -1,5 +1,5 @@
 import { getDb, mapConfigRow, mapDetectionRow, mapSessionRow } from '../database/db.ts';
-import { getCalibrationMode } from '../analytics/speed.ts';
+import { validateCalibration } from '../analytics/speed.ts';
 import { computeBlindZoneOccupants } from '../analytics/zones.ts';
 import type { ObjectClass, RiskSeverity, SessionMetrics, VehicleSpeedSummary } from '../../src/types/api.ts';
 
@@ -35,9 +35,10 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
     .prepare('SELECT width, height FROM video_files WHERE id = ?')
     .get(session.videoId) as { width?: number; height?: number } | undefined;
   const speedLimitKmh = config ? config.speedLimitKmh : 60;
-  const calibrationMode = config
-    ? getCalibrationMode(config.calibration, Number(videoRow?.width || 960), Number(videoRow?.height || 540))
-    : 'uncalibrated';
+  const calValidation = config
+    ? validateCalibration(config.calibration, Number(videoRow?.width || 960), Number(videoRow?.height || 540))
+    : { valid: false, mode: 'uncalibrated' as const, reason: 'CALIBRATION REQUIRED — physical speed (km/h) is disabled.' };
+  const calibrationMode = calValidation.mode;
 
   const categoryCounts: SessionMetrics['categoryCounts'] = {
     car: { uniqueTracks: 0, frameDetections: 0 },
@@ -263,5 +264,6 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
     speedSeries,
     activeBlindZones,
     sampleFrameTimestamps: seriesRows.map((r) => Number(Number(r.timestamp_sec).toFixed(2))),
+    calibrationStatusReason: calValidation.reason,
   };
 }

@@ -8,12 +8,19 @@ import { ensureStorageDirs } from './server/config.ts';
 import { getDb } from './server/database/db.ts';
 import { apiRouter } from './server/api/router.ts';
 import { wsHub } from './server/services/wsHub.ts';
+import { seedDefaultVideos } from './server/services/defaultLibrary.ts';
 
 dotenv.config();
 
 async function bootstrap() {
   ensureStorageDirs();
   getDb(); // Initialize SQLite schema immediately on boot
+  seedDefaultVideos()
+    .then((r) => {
+      if (r.imported > 0) console.log(`Seeded ${r.imported} default offline video(s).`);
+      if (r.errors.length > 0) console.warn('Default video seed warnings:', r.errors);
+    })
+    .catch((err) => console.warn('Default video seed failed:', err));
 
   const app = express();
   app.use(express.json({ limit: '4mb' }));

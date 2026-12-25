@@ -79,9 +79,26 @@ export function TrajectoryHeatmap({
     }
     octx.putImageData(img, 0, 0);
 
+    // Match the exact rendered rect of the reference frame (fixes portrait video pillarbox offset!)
+    let offsetX = 0;
+    let offsetY = 0;
+    let drawW = w;
+    let drawH = h;
+    if (heatmap.referenceFrameUrl && heatmap.referenceWidth && heatmap.referenceHeight) {
+      const refAspect = heatmap.referenceWidth / Math.max(1, heatmap.referenceHeight);
+      const boxAspect = w / Math.max(1, h);
+      if (refAspect > boxAspect) {
+        drawH = w / refAspect;
+        offsetY = (h - drawH) / 2;
+      } else {
+        drawW = h * refAspect;
+        offsetX = (w - drawW) / 2;
+      }
+    }
+
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(offscreen, 0, 0, w, h);
+    ctx.drawImage(offscreen, offsetX, offsetY, drawW, drawH);
 
     // Draw directional movement flow vectors overlaid on density map
     const vectors = heatmap.flowVectors || [];
@@ -91,8 +108,8 @@ export function TrajectoryHeatmap({
       ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
       ctx.lineWidth = 1.5;
       for (const v of vectors) {
-        const cx = v.x * w;
-        const cy = v.y * h;
+        const cx = offsetX + v.x * drawW;
+        const cy = offsetY + v.y * drawH;
         const len = Math.min(20, 10 + v.count * 1.4);
         const x1 = cx - (v.dx * len) / 2;
         const y1 = cy - (v.dy * len) / 2;
@@ -222,11 +239,17 @@ export function TrajectoryHeatmap({
         )}
         {heatmap && heatmap.pointCount > 0 && (
           <div className="absolute bottom-1.5 right-2 flex items-center gap-2 text-[10px] font-mono text-slate-200 bg-[#040b1a]/85 px-2 py-0.5 rounded tabular-nums border border-sky-500/25">
+            {heatmap.trackCount !== undefined && heatmap.trackCount > 0 && (
+              <>
+                <span className="text-slate-200">{heatmap.trackCount} tracks</span>
+                <span className="text-sky-500/50">·</span>
+              </>
+            )}
             <span>{heatmap.pointCount} pts</span>
             {heatmap.flowVectors && heatmap.flowVectors.length > 0 && (
               <>
                 <span className="text-sky-500/50">·</span>
-                <span className="text-cyan-300">{heatmap.flowVectors.length} flow vectors</span>
+                <span className="text-cyan-300">{heatmap.flowVectors.length} vectors</span>
               </>
             )}
           </div>

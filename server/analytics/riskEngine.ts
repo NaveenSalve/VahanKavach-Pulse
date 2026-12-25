@@ -27,6 +27,56 @@ function bboxDistanceNormalized(
   return Math.hypot(dx, dy);
 }
 
+function bboxOverlapRatioMinArea(
+  a: DetectionWithSpeed['bbox'],
+  b: DetectionWithSpeed['bbox']
+): number {
+  const ix = Math.max(0, Math.min(a.xmax, b.xmax) - Math.max(a.xmin, b.xmin));
+  const iy = Math.max(0, Math.min(a.ymax, b.ymax) - Math.max(a.ymin, b.ymin));
+  const inter = ix * iy;
+  if (inter <= 0) return 0;
+  const areaA = Math.max(1e-6, (a.xmax - a.xmin) * (a.ymax - a.ymin));
+  const areaB = Math.max(1e-6, (b.xmax - b.xmin) * (b.ymax - b.ymin));
+  return inter / Math.min(areaA, areaB);
+}
+
+function isEgoCameraLabel(label?: string): boolean {
+  if (!label) return false;
+  return /\b(ego|rider'?s?\s+(arm|hand|motorcycle|bike|handlebar|dashboard)|own\s+(motorcycle|bike|scooter)|camera\s+bike|dashboard|handlebar)\b/i.test(
+    label
+  );
+}
+
+/**
+ * Returns true when a person box is riding/seated on a motorcycle or bicycle box
+ * (so we never emit false near-miss or collision alerts between a rider and their own bike).
+ */
+function isRiderOnTwoWheeler(a: DetectionWithSpeed, b: DetectionWithSpeed): boolean {
+  const person = a.objectClass === 'person' ? a : b.objectClass === 'person' ? b : null;
+  const bike =
+    a.objectClass === 'motorcycle' || a.objectClass === 'bicycle'
+      ? a
+      : b.objectClass === 'motorcycle' || b.objectClass === 'bicycle'
+      ? b
+      : null;
+  if (!person || !bike) return false;
+
+  const lbl = (person.sourceLabel || '').toLowerCase();
+  const isFallenOrHelper = /\b(fallen|lying|collapsed|bystander|pedestrian|helper|rescu|walk|stand)\b/.test(lbl);
+  if (isFallenOrHelper) return false;
+
+  const overlapRatio = bboxOverlapRatioMinArea(person.bbox, bike.bbox);
+  const bikeW = Math.max(0.01, bike.bbox.xmax - bike.bbox.xmin);
+  const horizOffset = Math.abs(person.centerX - bike.centerX);
+  const isStacked =
+    horizOffset <= bikeW * 0.65 &&
+    person.bbox.ymax >= bike.bbox.ymin - 0.02 &&
+    person.bbox.ymax <= bike.bbox.ymax + 0.02 &&
+    person.bbox.ymin <= bike.centerY + 0.03;
+
+  return overlapRatio >= 0.42 || (isStacked && overlapRatio >= 0.15) || /\b(rider|passenger)\b/.test(lbl) && overlapRatio >= 0.1;
+}
+
 export interface VisualIncidentCueInput {
   timestampSec: number;
   cueType: 'fallen_vehicle' | 'fallen_person' | 'collision_impact' | 'roadside_rescue';
@@ -46,6 +96,7 @@ const CUE_LABELS: Record<VisualIncidentCueInput['cueType'], string> = {
  * Independent risk analysis engine.
  * Rules:
  * - Never classifies bounding-box overlap as a confirmed accident.
+ * - Excludes rider-on-own-two-wheeler and ego-camera foreground detections.
  * - Does not output time-to-collision (TTC) without validated 3D geometry (labels TTC unavailable).
  * - Flags near-miss candidates and incident candidates strictly from proximity, VRU involvement,
  *   relative convergence across frames, calibrated overspeed, configured blind-zone occupancy,
@@ -75,12 +126,12 @@ export function evaluateRiskEvents(params: {
   const emittedCueTimes = new Map<string, number>();
   for (const cue of [...visualIncidentCues].sort((a, b) => a.timestampSec - b.timestampSec)) {
     const lastTime = emittedCueTimes.get(cue.cueType);
-    // Deduplicate same cue type within 6 seconds to avoid repeating one crash phase
-    if (lastTime !== undefined && cue.timestampSec - lastTime < 6) continue;
+    // Deduplicate same cue type within 12 seconds so one stationary aftermath isn't repeated
+    if (lastTime !== undefined && cue.timestampSec - lastTime < 12) continue;
     emittedCueTimes.set(cue.cueType, cue.timestampSec);
 
     const frameTracks = detections
-      .filter((d) => Math.abs(d.timestampSec - cue.timestampSec) < 0.35)
+      .filter((d) => Math.abs(d.timestampSec - cue.timestampSec) < 0.35 && !isEgoCameraLabel(d.sourceLabel))
       .slice(0, 6)
       .map((d) => d.trackId);
 
@@ -187,6 +238,9 @@ export function evaluateRiskEvents(params: {
       for (let j = i + 1; j < frameDets.length; j++) {
         const a = frameDets[i];
         const b = frameDets[j];
+        if (isEgoCameraLabel(a.sourceLabel) || isEgoCameraLabel(b.sourceLabel)) continue;
+        if (isRiderOnTwoWheeler(a, b)) continue;
+
         const idLo = Math.min(a.trackId, b.trackId);
         const idHi = Math.max(a.trackId, b.trackId);
         const pairKey = `${idLo}-${idHi}`;

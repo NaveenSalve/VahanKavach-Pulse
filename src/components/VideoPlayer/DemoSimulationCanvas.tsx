@@ -20,6 +20,7 @@ interface DemoSimulationCanvasProps {
   simSpeed: number;
   activeObjects: DemoObjectState[];
   events: SafetyEvent[];
+  impactEvent?: { x: number; y: number; timestampSec: number; label: string } | null;
   overallRisk: RiskSeverity | 'none';
   categoryFilter: string;
   onTogglePlay: () => void;
@@ -56,6 +57,7 @@ export function DemoSimulationCanvas({
   simSpeed,
   activeObjects,
   events,
+  impactEvent,
   overallRisk,
   categoryFilter,
   onTogglePlay,
@@ -162,6 +164,79 @@ export function DemoSimulationCanvas({
         );
         ctx.restore();
       }
+    } else if (scenarioId === 'junction_crash_sim') {
+      // T-Junction diagonal highway matching user's elevated crash footage
+      ctx.fillStyle = '#0e192d';
+      ctx.fillRect(0, 0, w, h);
+      // Main diagonal asphalt band
+      ctx.fillStyle = '#182438';
+      ctx.beginPath();
+      ctx.moveTo(0, h * 0.22);
+      ctx.lineTo(w, h * 0.42);
+      ctx.lineTo(w, h * 0.96);
+      ctx.lineTo(0, h * 0.72);
+      ctx.closePath();
+      ctx.fill();
+      // Branch road going right-up
+      ctx.beginPath();
+      ctx.moveTo(w * 0.56, h * 0.34);
+      ctx.lineTo(w, h * 0.26);
+      ctx.lineTo(w, h * 0.50);
+      ctx.lineTo(w * 0.58, h * 0.56);
+      ctx.closePath();
+      ctx.fill();
+      // Dashed yellow centerline
+      ctx.save();
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.7)';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([18, 16]);
+      ctx.beginPath();
+      ctx.moveTo(0, h * 0.47);
+      ctx.lineTo(w, h * 0.70);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.6)';
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.fillText('T-JUNCTION MONITORED ZONE (SIMULATION · IMPACT AT 00:08)', 16, h * 0.14);
+    } else if (scenarioId === 'pov_crash_sim') {
+      // Forward rider POV perspective highway
+      ctx.fillStyle = '#081224';
+      ctx.fillRect(0, 0, w, h * 0.40); // horizon sky
+      ctx.fillStyle = '#162236';
+      ctx.beginPath();
+      ctx.moveTo(w * 0.36, h * 0.38);
+      ctx.lineTo(w * 0.64, h * 0.38);
+      ctx.lineTo(w, h);
+      ctx.lineTo(0, h);
+      ctx.closePath();
+      ctx.fill();
+      // Perspective lane dividers
+      ctx.save();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([18, 14]);
+      ctx.beginPath();
+      ctx.moveTo(w * 0.45, h * 0.38); ctx.lineTo(w * 0.22, h);
+      ctx.moveTo(w * 0.55, h * 0.38); ctx.lineTo(w * 0.78, h);
+      ctx.stroke();
+      ctx.restore();
+      // Ego motorcycle handlebar silhouette at bottom center
+      ctx.save();
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(w * 0.27, h * 0.90);
+      ctx.lineTo(w * 0.42, h * 0.87);
+      ctx.lineTo(w * 0.58, h * 0.87);
+      ctx.lineTo(w * 0.73, h * 0.90);
+      ctx.stroke();
+      ctx.fillStyle = '#0ea5e9';
+      ctx.fillRect(w * 0.46, h * 0.83, w * 0.08, h * 0.05);
+      ctx.fillStyle = '#bae6fd';
+      ctx.font = '600 9px "JetBrains Mono", monospace';
+      ctx.fillText('EGO POV', w * 0.476, h * 0.863);
+      ctx.restore();
     } else {
       // 4-way urban junction background
       ctx.fillStyle = '#121d33';
@@ -277,7 +352,33 @@ export function DemoSimulationCanvas({
       ctx.fillText(label, x + 5, ty + 13);
       ctx.restore();
     }
-  }, [activeObjects, categoryFilter, scenarioId, blindZonePolygon]);
+
+    // 3. Pulsing collision impact ring for crash simulation scenarios
+    if (impactEvent) {
+      const ix = impactEvent.x * w;
+      const iy = impactEvent.y * h;
+      const elapsed = Math.max(0, simTimeSec - impactEvent.timestampSec);
+      const pulse = 28 + ((elapsed * 22) % 36);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.9)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(ix, iy, pulse, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
+      ctx.beginPath();
+      ctx.arc(ix, iy, 30, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fecaca';
+      ctx.font = '700 11px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(impactEvent.label).width + 12;
+      ctx.fillStyle = 'rgba(127, 29, 29, 0.92)';
+      ctx.fillRect(ix - tw / 2, Math.max(8, iy - 54), tw, 20);
+      ctx.fillStyle = '#fee2e2';
+      ctx.fillText(impactEvent.label, ix - tw / 2 + 6, Math.max(22, iy - 40));
+      ctx.restore();
+    }
+  }, [activeObjects, categoryFilter, scenarioId, blindZonePolygon, impactEvent, simTimeSec]);
 
   const riskBadgeStyle =
     overallRisk === 'high'
