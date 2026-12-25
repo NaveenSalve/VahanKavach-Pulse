@@ -75,15 +75,30 @@ export function SettingsPage({
               <span className="text-slate-400">Local RT-DETR Worker: </span>
               <span
                 className={
-                  health?.localCvReady ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'
+                  health?.localCvReady
+                    ? 'text-emerald-300 font-semibold'
+                    : health?.localCvStatus === 'starting'
+                    ? 'text-cyan-300 font-semibold'
+                    : health?.localCvStatus === 'degraded'
+                    ? 'text-red-300 font-semibold'
+                    : 'text-amber-300 font-semibold'
                 }
               >
                 {health
                   ? health.localCvReady
                     ? `Ready (${health.localCvDevice || 'cpu'}, ${health.localCvPrecision || 'fp32'})`
-                    : `Offline (${health.localCvWorkerUrl || '127.0.0.1:8765'})`
+                    : health.localCvStatus === 'starting'
+                    ? `Starting… (${health.localCvWorkerUrl || '127.0.0.1:8765'})`
+                    : health.localCvStatus === 'degraded'
+                    ? `Degraded (${health.localCvWorkerUrl || '127.0.0.1:8765'})`
+                    : `Unavailable (${health.localCvWorkerUrl || '127.0.0.1:8765'})`
                   : '…'}
               </span>
+              {health && !health.localCvReady && health.localCvError && (
+                <div className="mt-1 text-[11px] text-slate-400 leading-snug">
+                  {health.localCvError}
+                </div>
+              )}
             </div>
             <div>
               <span className="text-slate-400">Object Tracker: </span>

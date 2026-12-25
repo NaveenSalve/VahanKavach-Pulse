@@ -92,11 +92,31 @@ function clampBox(raw: Partial<BoundingBox>): BoundingBox | null {
   };
 }
 
+function formatStartupHint(): string {
+  return process.platform === 'win32'
+    ? 'Run .\\cv_worker\\setup.ps1 (first time) then .\\cv_worker\\start_worker.ps1'
+    : 'Run ./cv_worker/setup.sh (first time) then ./cv_worker/start_worker.sh';
+}
+
+function normalizeWorkerStatus(
+  rawStatus: unknown,
+  ready: boolean
+): LocalCvWorkerStatus['status'] {
+  if (ready) return 'ready';
+  const s = String(rawStatus || '').toLowerCase();
+  if (s === 'starting' || s === 'loading') return 'starting';
+  if (s === 'degraded' || s === 'error') return 'degraded';
+  if (s === 'unavailable') return 'unavailable';
+  return 'starting';
+}
+
 /**
- * Checks local RT-DETR Python inference worker readiness (never hangs; 1.5s timeout).
+ * Checks local RT-DETR Python inference worker health & readiness (bounded timeout).
+ * Queries /health so starting/degraded diagnostics (device, CUDA, errors) are preserved.
  */
 export async function checkLocalWorkerHealth(timeoutMs = 1500): Promise<LocalCvWorkerStatus> {
   const checkedAt = new Date().toISOString();
+  const configuredModel = process.env.RTDETR_MODEL_ID || DEFAULT_RTDETR_MODEL;
   let workerUrl = DEFAULT_CV_WORKER_URL;
   try {
     workerUrl = getLocalCvWorkerUrl();
@@ -105,9 +125,9 @@ export async function checkLocalWorkerHealth(timeoutMs = 1500): Promise<LocalCvW
       available: false,
       status: 'error',
       workerUrl,
-      model: DEFAULT_RTDETR_MODEL,
+      model: configuredModel,
       modelLicense: 'Apache-2.0',
-      tracker: 'ByteTrack (TypeScript + optional Python)',
+      tracker: 'ByteTrack (MIT)',
       trackerLicense: 'MIT',
       device: 'unavailable',
       cudaAvailable: false,
@@ -123,16 +143,23 @@ export async function checkLocalWorkerHealth(timeoutMs = 1500): Promise<LocalCvW
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${workerUrl}/ready`, {
+    const res = await fetch(`${workerUrl}/health`, {
       method: 'GET',
       signal: controller.signal,
     });
     if (!res.ok) {
+      let detail = `Worker responded HTTP ${res.status}`;
+      try {
+        const body = (await res.json()) as { detail?: string; error?: string };
+        if (body.detail || body.error) detail = String(body.detail || body.error);
+      } catch {
+        // keep HTTP code detail
+      }
       return {
         available: false,
-        status: res.status === 503 ? 'loading' : 'error',
+        status: res.status === 503 ? 'degraded' : 'error',
         workerUrl,
-        model: DEFAULT_RTDETR_MODEL,
+        model: configuredModel,
         modelLicense: 'Apache-2.0',
         tracker: 'ByteTrack (MIT)',
         trackerLicense: 'MIT',
@@ -142,30 +169,67 @@ export async function checkLocalWorkerHealth(timeoutMs = 1500): Promise<LocalCvW
         gpuName: null,
         gpuMemoryMb: null,
         classes: SUPPORTED_CV_CLASSES,
-        error: `Worker responded HTTP ${res.status}`,
+        error: detail,
         checkedAt,
       };
     }
-    const data = (await res.json()) as Record<string, unknown>;
+
+    let data: Record<string, unknown>;
+    try {
+      data = (await res.json()) as Record<string, unknown>;
+    } catch {
+      return {
+        available: false,
+        status: 'degraded',
+        workerUrl,
+        model: configuredModel,
+        modelLicense: 'Apache-2.0',
+        tracker: 'ByteTrack (MIT)',
+        trackerLicense: 'MIT',
+        device: 'unavailable',
+        cudaAvailable: false,
+        precision: 'unknown',
+        gpuName: null,
+        gpuMemoryMb: null,
+        classes: SUPPORTED_CV_CLASSES,
+        error: `Worker at ${workerUrl} returned malformed JSON on /health.`,
+        checkedAt,
+      };
+    }
+
     const ready = Boolean(data.ready);
+    const status = normalizeWorkerStatus(data.status, ready);
+    const warnings = Array.isArray(data.warnings)
+      ? data.warnings.map((w) => String(w))
+      : undefined;
+
     return {
       available: ready,
-      status: ready ? 'ready' : 'loading',
+      status,
       workerUrl,
-      model: String(data.model || DEFAULT_RTDETR_MODEL),
+      model: String(data.model || configuredModel),
       modelLicense: String(data.model_license || 'Apache-2.0'),
       tracker: String(data.tracker || 'ByteTrack (MIT)'),
       trackerLicense: String(data.tracker_license || 'MIT'),
-      device: String(data.device || 'cpu'),
+      device: String(data.device || (ready ? 'cpu' : 'unavailable')),
       cudaAvailable: Boolean(data.cuda_available),
-      precision: String(data.precision || 'fp32'),
+      precision: String(data.precision || (ready ? 'fp32' : 'unknown')),
       gpuName: data.gpu_name ? String(data.gpu_name) : null,
       gpuMemoryMb:
         typeof data.gpu_memory_mb === 'number' && Number.isFinite(data.gpu_memory_mb)
           ? data.gpu_memory_mb
           : null,
+      modelLoadTimeMs:
+        typeof data.model_load_time_ms === 'number' && Number.isFinite(data.model_load_time_ms)
+          ? data.model_load_time_ms
+          : null,
+      inferenceCount:
+        typeof data.inference_count === 'number' && Number.isFinite(data.inference_count)
+          ? data.inference_count
+          : undefined,
+      warnings,
       classes: SUPPORTED_CV_CLASSES,
-      error: null,
+      error: data.error ? String(data.error) : ready ? null : `Worker is ${status}.`,
       checkedAt,
     };
   } catch (err) {
@@ -174,7 +238,7 @@ export async function checkLocalWorkerHealth(timeoutMs = 1500): Promise<LocalCvW
       available: false,
       status: 'unavailable',
       workerUrl,
-      model: process.env.RTDETR_MODEL_ID || DEFAULT_RTDETR_MODEL,
+      model: configuredModel,
       modelLicense: 'Apache-2.0',
       tracker: 'ByteTrack (MIT)',
       trackerLicense: 'MIT',
@@ -185,8 +249,8 @@ export async function checkLocalWorkerHealth(timeoutMs = 1500): Promise<LocalCvW
       gpuMemoryMb: null,
       classes: SUPPORTED_CV_CLASSES,
       error: isAbort
-        ? `Local CV worker timed out at ${workerUrl}`
-        : `Local CV worker unreachable at ${workerUrl}. Start cv_worker/worker.py to enable local RT-DETR inference.`,
+        ? `Local CV worker health check timed out after ${timeoutMs}ms at ${workerUrl}.`
+        : `Local CV worker unreachable at ${workerUrl}. ${formatStartupHint()} to enable local RT-DETR inference (no Gemini/cloud key required).`,
       checkedAt,
     };
   } finally {
@@ -212,7 +276,11 @@ export async function detectFrameViaLocalWorker(
   }
   const base64Image = fs.readFileSync(framePath).toString('base64');
   const lowThresh = Math.max(0.05, Math.min(0.6, opts?.lowConfidenceThreshold ?? 0.15));
-  const timeoutMs = Math.max(1000, Math.min(30000, opts?.timeoutMs ?? 12000));
+  const defaultTimeout = Number(process.env.CV_WORKER_TIMEOUT_MS || 30000);
+  const timeoutMs = Math.max(
+    1000,
+    Math.min(60000, opts?.timeoutMs ?? (Number.isFinite(defaultTimeout) ? defaultTimeout : 30000))
+  );
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -229,11 +297,14 @@ export async function detectFrameViaLocalWorker(
     });
 
     if (res.status === 503) {
-      throw new LocalCvError(
-        'model_not_loaded',
-        'Local RT-DETR model is still loading or failed to initialize.',
-        503
-      );
+      let detail = 'Local RT-DETR model is still loading or failed to initialize.';
+      try {
+        const body = (await res.json()) as { detail?: string; error?: string };
+        if (body.detail || body.error) detail = String(body.detail || body.error);
+      } catch {
+        // keep default 503 message
+      }
+      throw new LocalCvError('model_not_loaded', detail, 503);
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -307,7 +378,7 @@ export async function detectFrameViaLocalWorker(
     }
     throw new LocalCvError(
       'worker_unavailable',
-      `Local RT-DETR worker is unreachable at ${workerUrl}. Run "cd cv_worker && ./setup.sh && uvicorn worker:app --host 127.0.0.1 --port 8765" to start local inference (zero Gemini/cloud keys required).`,
+      `Local RT-DETR worker is unreachable at ${workerUrl}. ${formatStartupHint()} to start local inference (zero Gemini/cloud keys required).`,
       503
     );
   } finally {

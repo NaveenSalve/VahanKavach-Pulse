@@ -7,6 +7,7 @@ import { analyzeSessionFrameQuality } from '../vision/frameQuality.ts';
 import { buildUniformSampleTimestamps } from '../vision/sampling.ts';
 import { runDenseTemporalDecode } from '../vision/denseDecoder.ts';
 import {
+  checkLocalWorkerHealth,
   DEFAULT_RTDETR_MODEL,
   detectFrameViaLocalWorker,
   LocalCvError,
@@ -304,6 +305,35 @@ export async function runAnalysisPipeline(
       minConfirmHits: 1,
     });
 
+    // Preflight worker health check so starting/degraded/unavailable states surface accurately
+    const preflight = await checkLocalWorkerHealth(1500);
+    if (!preflight.available) {
+      if (preflight.status === 'starting' || preflight.status === 'degraded') {
+        throw new LocalCvError(
+          'model_not_loaded',
+          `Local RT-DETR worker is ${preflight.status} at ${preflight.workerUrl}: ${preflight.error || 'Model not ready yet.'}`,
+          503
+        );
+      }
+      if (preflight.status === 'error') {
+        throw new LocalCvError(
+          'invalid_url',
+          preflight.error || `Invalid local CV worker configuration (${preflight.workerUrl}).`,
+          400
+        );
+      }
+      throw new LocalCvError(
+        'worker_unavailable',
+        preflight.error || `Local RT-DETR worker is unreachable at ${preflight.workerUrl}.`,
+        503
+      );
+    }
+
+    const inferenceTimeoutMs = Math.max(
+      1000,
+      Math.min(60000, Number(process.env.CV_WORKER_TIMEOUT_MS || 30000))
+    );
+
     const allTracked: TrackedDetection[] = [];
     let totalDetectorMs = 0;
     let detectedModelVersion = DEFAULT_RTDETR_MODEL;
@@ -313,7 +343,7 @@ export async function runAnalysisPipeline(
       const frame = extractedFrames[i];
       const detResult = await detectFrameViaLocalWorker(frame.fullPath, {
         lowConfidenceThreshold: 0.15,
-        timeoutMs: 12000,
+        timeoutMs: inferenceTimeoutMs,
       });
       totalDetectorMs += detResult.inferenceLatencyMs;
       detectedModelVersion = detResult.modelVersion;

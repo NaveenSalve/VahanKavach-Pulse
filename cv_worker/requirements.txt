@@ -1,13 +1,13 @@
-# License-audited dependencies for VahanKavach-Pulse Local CV Worker
-# PyTorch (CUDA 12.1 wheel recommended on RTX 3050 Laptop GPU):
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-torch>=2.2.0
-torchvision>=0.17.0
-transformers>=4.43.0
-opencv-python-headless>=4.9.0
-numpy>=1.26.0
-scipy>=1.11.0
-Pillow>=10.0.0
-fastapi>=0.111.0
-uvicorn>=0.30.0
-pydantic>=2.7.0
+# Compatible pinned dependencies for VahanKavach-Pulse Local CV Worker
+# NOTE: Install torch + torchvision FIRST via setup.ps1 / setup.sh using the
+# appropriate wheel index (cu121 for RTX 3050 CUDA, or cpu fallback).
+# NumPy is capped below 2.0 to preserve ABI compatibility across PyTorch/OpenCV wheels.
+transformers>=4.43.0,<4.52.0
+opencv-python-headless>=4.9.0,<4.12.0
+numpy>=1.26.0,<2.0.0
+scipy>=1.11.0,<1.16.0
+Pillow>=10.0.0,<12.0.0
+fastapi>=0.111.0,<0.116.0
+uvicorn>=0.30.0,<0.35.0
+pydantic>=2.7.0,<3.0.0
+psutil>=5.9.0,<7.0.0

@@ -281,7 +281,7 @@ export interface CameraMotionDiagnostics {
 
 export interface LocalCvWorkerStatus {
   available: boolean;
-  status: 'ready' | 'unavailable' | 'loading' | 'error';
+  status: 'starting' | 'ready' | 'degraded' | 'unavailable' | 'loading' | 'error';
   workerUrl: string;
   model: string;
   modelLicense: string;
@@ -292,6 +292,9 @@ export interface LocalCvWorkerStatus {
   precision: string;
   gpuName: string | null;
   gpuMemoryMb: number | null;
+  modelLoadTimeMs?: number | null;
+  inferenceCount?: number;
+  warnings?: string[];
   classes: ObjectClass[];
   error: string | null;
   checkedAt: string;
