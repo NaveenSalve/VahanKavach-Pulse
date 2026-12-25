@@ -47,6 +47,20 @@ const CLASS_LABELS: Record<ObjectClass, string> = {
   truck: 'Truck',
 };
 
+const BUNDLED_VIDEO_URLS: Record<string, string> = {
+  'ua_detrac_48bedf6f.mp4': '/assets/aistudio/ua_detrac_48bedf6f.mp4',
+  'scooter_accident_cctv.mp4':
+    '/assets/aistudio/SaveInta.com_AQPl4xqMkJcwmu_KkKFQC6CrnxJrWu5_e0yJTKEaibm2IwGSIa_hCsR9PVWaiDW9gyTBC5cHho-lBkdVzhlYMS7r_lWNHB4VoTZ0wb7uueALhg_5fd7c58a.mp4',
+  'junction_two_wheeler_crash.mp4':
+    '/assets/aistudio/WhatsApp_Video_2026-12-25_at_6.44.04_PM_9495c50d.mp4',
+};
+
+const BUNDLED_THUMB_URLS: Record<string, string> = {
+  'ua_detrac_48bedf6f.mp4': '/assets/frames/vid_3cd301ad62d2_thumb.jpg',
+  'scooter_accident_cctv.mp4': '/assets/frames/vid_dd459e2516f8_thumb.jpg',
+  'junction_two_wheeler_crash.mp4': '/assets/frames/vid_069dc6a705f4_thumb.jpg',
+};
+
 export function VideoAnalysisPlayer({
   session,
   detections,
@@ -65,20 +79,6 @@ export function VideoAnalysisPlayer({
   const [duration, setDuration] = useState(0);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [showOverlay, setShowOverlay] = useState(true);
-
-const BUNDLED_VIDEO_URLS: Record<string, string> = {
-  'ua_detrac_48bedf6f.mp4': '/assets/aistudio/ua_detrac_48bedf6f.mp4',
-  'scooter_accident_cctv.mp4':
-    '/assets/aistudio/SaveInta.com_AQPl4xqMkJcwmu_KkKFQC6CrnxJrWu5_e0yJTKEaibm2IwGSIa_hCsR9PVWaiDW9gyTBC5cHho-lBkdVzhlYMS7r_lWNHB4VoTZ0wb7uueALhg_5fd7c58a.mp4',
-  'junction_two_wheeler_crash.mp4':
-    '/assets/aistudio/WhatsApp_Video_2026-12-25_at_6.44.04_PM_9495c50d.mp4',
-};
-
-const BUNDLED_THUMB_URLS: Record<string, string> = {
-  'ua_detrac_48bedf6f.mp4': '/assets/frames/vid_3cd301ad62d2_thumb.jpg',
-  'scooter_accident_cctv.mp4': '/assets/frames/vid_dd459e2516f8_thumb.jpg',
-  'junction_two_wheeler_crash.mp4': '/assets/frames/vid_069dc6a705f4_thumb.jpg',
-};
 
   const [videoError, setVideoError] = useState(false);
   const [useStaticFallback, setUseStaticFallback] = useState(false);

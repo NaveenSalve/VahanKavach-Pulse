@@ -16,43 +16,43 @@ export function DetectionStatsPanel({ metrics }: DetectionStatsPanelProps) {
       key: 'car',
       label: 'Cars',
       icon: Car,
-      unique: counts?.car.uniqueTracks ?? 0,
-      frames: counts?.car.frameDetections ?? 0,
+      unique: counts?.car?.uniqueTracks ?? 0,
+      frames: counts?.car?.frameDetections ?? 0,
     },
     {
       key: 'motorcycle',
       label: 'Motorcycles',
       icon: Bike,
-      unique: counts?.motorcycle.uniqueTracks ?? 0,
-      frames: counts?.motorcycle.frameDetections ?? 0,
+      unique: counts?.motorcycle?.uniqueTracks ?? 0,
+      frames: counts?.motorcycle?.frameDetections ?? 0,
     },
     {
       key: 'bicycle',
       label: 'Bicycles',
       icon: Bike,
-      unique: counts?.bicycle.uniqueTracks ?? 0,
-      frames: counts?.bicycle.frameDetections ?? 0,
+      unique: counts?.bicycle?.uniqueTracks ?? 0,
+      frames: counts?.bicycle?.frameDetections ?? 0,
     },
     {
       key: 'person',
       label: 'Pedestrians',
       icon: Footprints,
-      unique: counts?.person.uniqueTracks ?? 0,
-      frames: counts?.person.frameDetections ?? 0,
+      unique: counts?.person?.uniqueTracks ?? 0,
+      frames: counts?.person?.frameDetections ?? 0,
     },
     {
       key: 'bus',
       label: 'Buses',
       icon: Bus,
-      unique: counts?.bus.uniqueTracks ?? 0,
-      frames: counts?.bus.frameDetections ?? 0,
+      unique: counts?.bus?.uniqueTracks ?? 0,
+      frames: counts?.bus?.frameDetections ?? 0,
     },
     {
       key: 'truck',
       label: 'Trucks',
       icon: Truck,
-      unique: counts?.truck.uniqueTracks ?? 0,
-      frames: counts?.truck.frameDetections ?? 0,
+      unique: counts?.truck?.uniqueTracks ?? 0,
+      frames: counts?.truck?.frameDetections ?? 0,
     },
   ];
 
@@ -128,7 +128,7 @@ export function DetectionStatsPanel({ metrics }: DetectionStatsPanelProps) {
         {/* Confidence Donut */}
         <div className="flex flex-col items-center justify-center shrink-0 w-[108px]">
           <div className="relative w-[96px] h-[96px]">
-            <ResponsiveContainer width="100%" height="100%">
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
               <PieChart>
                 <Pie
                   data={pieData}

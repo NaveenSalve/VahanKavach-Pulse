@@ -184,6 +184,7 @@ export default function App() {
     events: SafetyEvent[];
     incidents: IncidentRecord[];
     heatmap: HeatmapData;
+    heatmapsByCategory?: Record<string, HeatmapData>;
   };
   const staticSnapshotRef = useRef<StaticBundleEntry[] | null>(null);
 
@@ -246,7 +247,7 @@ export default function App() {
           setDetections(entry.detections);
           setEvents(entry.events);
           setIncidents(entry.incidents);
-          setHeatmap(entry.heatmap);
+          setHeatmap(entry.heatmapsByCategory?.[cat] || entry.heatmap);
           setSosLog([]);
           return;
         }
@@ -280,11 +281,25 @@ export default function App() {
           setDetections(entry.detections);
           setEvents(entry.events);
           setIncidents(entry.incidents);
-          setHeatmap(entry.heatmap);
+          setHeatmap(entry.heatmapsByCategory?.[cat] || entry.heatmap);
+          return;
+        }
+        // If live API suddenly failed for a bundled session, attempt static fallback load
+        const loaded = await loadStaticFallback();
+        if (loaded && staticSnapshotRef.current) {
+          const fallbackEntry = staticSnapshotRef.current.find((e) => e.session.id === sessionId);
+          if (fallbackEntry) {
+            setActiveSession(fallbackEntry.session);
+            setMetrics(fallbackEntry.metrics);
+            setDetections(fallbackEntry.detections);
+            setEvents(fallbackEntry.events);
+            setIncidents(fallbackEntry.incidents);
+            setHeatmap(fallbackEntry.heatmapsByCategory?.[cat] || fallbackEntry.heatmap);
+          }
         }
       }
     },
-    [heatmapCategory]
+    [heatmapCategory, loadStaticFallback]
   );
 
   useEffect(() => {
@@ -880,7 +895,7 @@ export default function App() {
           <span className="text-slate-300 hidden sm:inline truncate">
             {isDemo
               ? 'Deterministic Seed Engine (Fixed seed 20261225)'
-              : activeSession?.engineLabel || 'FFmpeg + Gemini Vision (gemini-3.5-flash-lite) + IoU Tracker'}
+              : activeSession?.engineLabel || 'Local CV (RT-DETR + ByteTrack) · FFmpeg · SQLite'}
           </span>
         </div>
 

@@ -185,6 +185,19 @@ export function TrajectoryHeatmap({
             src={heatmap.referenceFrameUrl}
             alt="Reference frame for trajectory heatmap"
             referrerPolicy="no-referrer"
+            onError={(e) => {
+              const img = e.currentTarget;
+              if (img.dataset.fallbackApplied) {
+                img.style.visibility = 'hidden';
+                return;
+              }
+              img.dataset.fallbackApplied = '1';
+              if (img.src.includes('/api/media/frames/')) {
+                img.src = img.src.replace('/api/media/frames/', '/assets/frames/');
+              } else {
+                img.style.visibility = 'hidden';
+              }
+            }}
             className="absolute inset-0 w-full h-full object-contain opacity-55"
           />
         ) : backdrop === 'highway' ? (

@@ -148,7 +148,7 @@ export function EventTimelinePanel({
                     </div>
                     <div className="text-xs font-medium text-slate-100 truncate">{ev.title}</div>
                     <div className="text-[10px] text-slate-400 truncate font-mono">
-                      IDs: {ev.involvedTrackIds.join(', ') || '—'} · {ev.severity.toUpperCase()}
+                      IDs: {(ev.involvedTrackIds || []).join(', ') || '—'} · {(ev.severity || 'low').toUpperCase()}
                     </div>
                   </div>
                   {ev.evidenceUrl ? (
@@ -156,6 +156,19 @@ export function EventTimelinePanel({
                       src={ev.evidenceUrl}
                       alt={`Evidence for ${ev.title}`}
                       referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (img.dataset.fallbackApplied) {
+                          img.style.visibility = 'hidden';
+                          return;
+                        }
+                        img.dataset.fallbackApplied = '1';
+                        if (img.src.includes('/api/media/frames/')) {
+                          img.src = img.src.replace('/api/media/frames/', '/assets/frames/');
+                        } else {
+                          img.style.visibility = 'hidden';
+                        }
+                      }}
                       className="w-12 h-9 object-cover rounded border border-sky-500/30 shrink-0 bg-black"
                     />
                   ) : (

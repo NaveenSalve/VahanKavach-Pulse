@@ -52,14 +52,27 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
 
   const hasValues = chartData.some((d) => d.value !== null && d.value !== undefined);
 
+  const pxSeriesValues = series
+    .map((pt) => pt.avgPixelSpeed)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const pxHistoryValues = history
+    .map((row) => row.avgPixelSpeed)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const latestPixelSpeed =
+    pxSeriesValues.length > 0 ? pxSeriesValues[pxSeriesValues.length - 1] : metrics?.avgPixelSpeed ?? null;
+  const maxPixelSpeed =
+    pxHistoryValues.length > 0 || pxSeriesValues.length > 0
+      ? Math.max(...pxHistoryValues, ...pxSeriesValues)
+      : null;
+
   const currentDisplay = isCalibrated
     ? metrics?.currentSpeedKmh !== null && metrics?.currentSpeedKmh !== undefined
       ? `${metrics.currentSpeedKmh.toFixed(1)}`
       : metrics?.avgSpeedKmh !== null && metrics?.avgSpeedKmh !== undefined
       ? `${metrics.avgSpeedKmh.toFixed(1)}`
       : '—'
-    : metrics?.avgPixelSpeed !== null && metrics?.avgPixelSpeed !== undefined
-    ? `${metrics.avgPixelSpeed.toFixed(1)}`
+    : latestPixelSpeed !== null
+    ? `${latestPixelSpeed.toFixed(1)}`
     : '—';
 
   const avgDisplay = isCalibrated
@@ -74,8 +87,8 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
     ? metrics?.maxSpeedKmh !== null && metrics?.maxSpeedKmh !== undefined
       ? `${metrics.maxSpeedKmh.toFixed(1)}`
       : '—'
-    : history.length > 0 && history[0].avgPixelSpeed !== null
-    ? `${history[0].avgPixelSpeed.toFixed(1)}`
+    : maxPixelSpeed !== null
+    ? `${maxPixelSpeed.toFixed(1)}`
     : '—';
 
   const unit = isCalibrated ? 'km/h' : 'px/s';
@@ -179,13 +192,13 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
                   'CALIBRATION REQUIRED — physical km/h requires 4-point road-plane or 2-point reference calibration.'}
             </p>
           )}
-          <div className="h-[138px] w-full">
+          <div className="h-[146px] min-h-[146px] w-full">
             {!hasValues ? (
               <div className="h-full flex items-center justify-center rounded-lg bg-[#030a18] border border-sky-500/20 text-xs text-slate-400 text-center px-3">
                 Speed trend appears once multi-frame tracks are recorded.
               </div>
             ) : (
-              <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={130}>
                 <LineChart data={chartData} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="rgba(56,189,248,0.12)" vertical={false} />
                   <XAxis
@@ -268,8 +281,8 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
                 <thead className="sticky top-0 bg-[#07152e] text-[9px] uppercase text-slate-400 font-mono">
                   <tr>
                     <th className="px-2 py-1">Track</th>
-                    <th className="px-1.5 py-1">Avg</th>
-                    <th className="px-1.5 py-1">Max</th>
+                    <th className="px-1.5 py-1">{isCalibrated ? 'Avg' : 'px/s'}</th>
+                    <th className="px-1.5 py-1">{isCalibrated ? 'Max' : 'Obs'}</th>
                     <th className="px-1.5 py-1 text-right">Conf</th>
                   </tr>
                 </thead>
@@ -299,9 +312,7 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
                           ? row.maxSpeedKmh !== null
                             ? `${row.maxSpeedKmh.toFixed(0)}`
                             : '—'
-                          : row.avgPixelSpeed !== null
-                          ? `${row.avgPixelSpeed.toFixed(0)}`
-                          : '—'}
+                          : row.sampleCount ?? 0}
                       </td>
                       <td className="px-1.5 py-1 text-right">
                         <span
@@ -309,7 +320,7 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
                             CONF_BADGE_CLASSES[row.measurementConfidence] || CONF_BADGE_CLASSES.low
                           }`}
                         >
-                          {row.measurementConfidence.slice(0, 3)}
+                          {(row.measurementConfidence || 'low').slice(0, 3)}
                         </span>
                       </td>
                     </tr>

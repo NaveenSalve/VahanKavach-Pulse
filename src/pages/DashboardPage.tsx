@@ -77,6 +77,7 @@ interface DashboardPageProps {
 
 export function DashboardPage({
   dataMode,
+  onDataModeChange,
   sessions,
   activeSessionId,
   onSelectSession,
@@ -172,6 +173,14 @@ export function DashboardPage({
                   </option>
                 ))}
               </select>
+              <button
+                type="button"
+                onClick={() => onDataModeChange('actual')}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/45 border border-sky-400/45 text-xs font-medium text-sky-100 whitespace-nowrap transition-colors"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Real Videos</span>
+              </button>
             </>
           ) : (
             <>
@@ -203,6 +212,14 @@ export function DashboardPage({
               >
                 <Upload className="w-3.5 h-3.5" />
                 <span>Upload Video</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDataModeChange('demo')}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/55 text-xs font-medium text-amber-200 whitespace-nowrap transition-colors"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                <span>Try Live Simulation</span>
               </button>
             </>
           )}
