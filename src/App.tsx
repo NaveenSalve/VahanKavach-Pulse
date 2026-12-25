@@ -93,7 +93,6 @@ export default function App() {
   const [seekRequest, setSeekRequest] = useState<{ timestampSec: number; nonce: number } | null>(
     null
   );
-  const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [sosLog, setSosLog] = useState<SOSSimulationRecord[]>([]);
   const [sosError, setSosError] = useState<string | null>(null);
   const [demoSosLog, setDemoSosLog] = useState<SOSSimulationRecord[]>([]);
@@ -206,17 +205,13 @@ export default function App() {
   }, []);
 
   const refreshCatalog = useCallback(async () => {
-    const [hRes, sRes, vRes] = await Promise.allSettled([
-      api.health(),
+    const [sRes, vRes] = await Promise.allSettled([
       api.listSessions(),
       api.listVideos(),
     ]);
 
-    const okHealth = hRes.status === 'fulfilled' && Boolean(hRes.value.ok);
     const sessList = sRes.status === 'fulfilled' && Array.isArray(sRes.value) ? sRes.value : [];
     const vidList = vRes.status === 'fulfilled' && Array.isArray(vRes.value) ? vRes.value : [];
-
-    setBackendOnline(okHealth);
 
     if (sessList.length > 0) {
       staticSnapshotRef.current = null;
@@ -877,27 +872,15 @@ export default function App() {
 
       {/* Bottom Status Bar */}
       <footer className="h-9 px-4 border-t border-sky-500/25 bg-[#040c1e]/98 flex items-center justify-between gap-4 text-[11px] shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          {isDemo ? (
+        {isDemo ? (
+          <div className="flex items-center gap-3 min-w-0">
             <span className="font-mono font-semibold text-amber-300 whitespace-nowrap">
               DEMO MODE — SIMULATED DATA
             </span>
-          ) : (
-            <span
-              className={`font-semibold whitespace-nowrap ${
-                backendOnline === false ? 'text-red-400' : 'text-emerald-400'
-              }`}
-            >
-              {backendOnline === false ? 'Backend Unreachable' : 'Backend Ready'}
-            </span>
-          )}
-          <span className="text-sky-500/40 hidden sm:inline">|</span>
-          <span className="text-slate-300 hidden sm:inline truncate">
-            {isDemo
-              ? 'Deterministic Seed Engine (Fixed seed 20261225)'
-              : activeSession?.engineLabel || 'Local CV (RT-DETR + ByteTrack) · FFmpeg · SQLite'}
-          </span>
-        </div>
+          </div>
+        ) : (
+          <div className="hidden md:block shrink-0" />
+        )}
 
         <div className="hidden md:flex items-center gap-2.5 flex-1 max-w-md">
           <span className="text-slate-300 font-mono tabular-nums whitespace-nowrap">

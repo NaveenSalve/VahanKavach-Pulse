@@ -243,15 +243,9 @@ export function DashboardPage({
             </>
           ) : (
             <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-300 whitespace-nowrap">
-              {session && (
-                <span
-                  className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
-                    session.engineType === 'local_cv'
-                      ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200'
-                      : 'bg-slate-900 border-slate-500/45 text-slate-300'
-                  }`}
-                >
-                  {session.engineType === 'local_cv' ? 'LOCAL CV · BYTETRACK' : 'LEGACY GEMINI'}
+              {session && session.engineType === 'local_cv' && (
+                <span className="px-2 py-0.5 rounded border text-[10px] font-semibold bg-emerald-950/70 border-emerald-500/50 text-emerald-200">
+                  LOCAL CV · BYTETRACK
                 </span>
               )}
               <span>
