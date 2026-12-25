@@ -1,0 +1,6 @@
+{
+  "name": "VahanKavach-Pulse",
+  "description": "AI-powered road safety intelligence platform for uploaded roadside and in-vehicle video analysis, tracking, calibrated speed estimation, blind-zone monitoring, and simulated SOS workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
