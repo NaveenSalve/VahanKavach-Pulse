@@ -9,13 +9,19 @@ import { getDb } from './server/database/db.ts';
 import { recoverStaleSosCountdowns } from './server/incidents/sosSimulator.ts';
 import { apiRouter } from './server/api/router.ts';
 import { wsHub } from './server/services/wsHub.ts';
-import { seedDefaultVideos } from './server/services/defaultLibrary.ts';
+import { seedDefaultVideos, seedPreAnalyzedSessions } from './server/services/defaultLibrary.ts';
 
 dotenv.config();
 
 async function bootstrap() {
   ensureStorageDirs();
   getDb(); // Initialize SQLite schema & migrations immediately on boot
+  const preSeed = seedPreAnalyzedSessions();
+  if (preSeed.sessionsSeeded > 0 || preSeed.videosCopied > 0 || preSeed.framesCopied > 0) {
+    console.log(
+      `Seeded pre-analyzed library (sessions=${preSeed.sessionsSeeded}, videos=${preSeed.videosCopied}, frames=${preSeed.framesCopied}).`
+    );
+  }
   const recovered = recoverStaleSosCountdowns();
   if (recovered.recoveredIds.length > 0) {
     console.log(

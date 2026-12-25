@@ -345,19 +345,36 @@ export function resetDbForTesting(): void {
   }
 }
 
+const BUNDLED_VIDEO_SOURCES: Record<string, string> = {
+  'ua_detrac_48bedf6f.mp4': 'ua_detrac_48bedf6f.mp4',
+  'scooter_accident_cctv.mp4':
+    'SaveInta.com_AQPl4xqMkJcwmu_KkKFQC6CrnxJrWu5_e0yJTKEaibm2IwGSIa_hCsR9PVWaiDW9gyTBC5cHho-lBkdVzhlYMS7r_lWNHB4VoTZ0wb7uueALhg_5fd7c58a.mp4',
+  'junction_two_wheeler_crash.mp4': 'WhatsApp_Video_2026-12-25_at_6.44.04_PM_9495c50d.mp4',
+  'motorcycle_pov_crash.mp4': 'WhatsApp_Video_2026-12-25_at_6.43.57_PM_95f2adc6.mp4',
+};
+
 export function mapVideoRow(row: Record<string, unknown>): VideoFileRecord {
   const id = String(row.id);
+  const originalName = String(row.original_name);
   const storedName = String(row.stored_name);
   const thumb = row.thumbnail_path ? `/api/media/frames/${String(row.thumbnail_path)}` : null;
   let fileAvailable = false;
   try {
     fileAvailable = fs.existsSync(resolveConfinedPath(PATHS.videos, storedName));
+    if (!fileAvailable) {
+      const bundledName = BUNDLED_VIDEO_SOURCES[originalName];
+      if (bundledName) {
+        fileAvailable =
+          fs.existsSync(resolveConfinedPath('public/assets/aistudio', bundledName)) ||
+          fs.existsSync(resolveConfinedPath('dist/assets/aistudio', bundledName));
+      }
+    }
   } catch {
     fileAvailable = false;
   }
   return {
     id,
-    originalName: String(row.original_name),
+    originalName,
     storedName,
     mimeType: String(row.mime_type),
     sizeBytes: Number(row.size_bytes),

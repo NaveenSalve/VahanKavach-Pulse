@@ -35,7 +35,11 @@ import { deleteFileIfExists, extractFrameJpeg, hasSufficientDiskSpace, probeVide
 import { buildTrajectoryHeatmap } from '../analytics/heatmap.ts';
 import { computeSessionMetrics } from '../services/metrics.ts';
 import { runAnalysisPipeline } from '../services/pipeline.ts';
-import { seedDefaultVideos } from '../services/defaultLibrary.ts';
+import {
+  resolveBundledFramePath,
+  resolveBundledVideoPath,
+  seedDefaultVideos,
+} from '../services/defaultLibrary.ts';
 import {
   buildReportPayload,
   generateCsvReport,
@@ -326,8 +330,13 @@ apiRouter.get('/videos/:videoId/stream', (req: Request, res: Response) => {
     return;
   }
   if (!fs.existsSync(videoPath)) {
-    res.status(404).json({ error: 'Video file missing on disk.' });
-    return;
+    const bundled = resolveBundledVideoPath(video.originalName);
+    if (bundled) {
+      videoPath = bundled;
+    } else {
+      res.status(404).json({ error: 'Video file missing on disk.' });
+      return;
+    }
   }
 
   const stat = fs.statSync(videoPath);
@@ -379,8 +388,13 @@ apiRouter.get('/media/frames/:filename', (req: Request, res: Response) => {
     return;
   }
   if (!fs.existsSync(imgPath)) {
-    res.status(404).json({ error: 'Frame image not found.' });
-    return;
+    const bundled = resolveBundledFramePath(filename);
+    if (bundled) {
+      imgPath = bundled;
+    } else {
+      res.status(404).json({ error: 'Frame image not found.' });
+      return;
+    }
   }
   res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('Cache-Control', 'public, max-age=3600');
