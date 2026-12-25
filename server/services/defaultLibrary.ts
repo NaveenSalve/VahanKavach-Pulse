@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PATHS, ensureStorageDirs, resolveConfinedPath } from '../config.ts';
 import { getDb } from '../database/db.ts';
 import { PRE_ANALYZED_SEED } from '../database/preAnalyzedSeed.ts';
@@ -51,14 +52,21 @@ export const DEFAULT_VIDEO_ASSETS: DefaultVideoAsset[] = [
   },
 ];
 
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ASSET_SEARCH_DIRS = [
   path.resolve(process.cwd(), 'public', 'assets', 'aistudio'),
   path.resolve(process.cwd(), 'dist', 'assets', 'aistudio'),
+  path.resolve(MODULE_DIR, 'assets', 'aistudio'),
+  path.resolve(MODULE_DIR, '..', 'public', 'assets', 'aistudio'),
+  path.resolve(MODULE_DIR, '..', '..', 'public', 'assets', 'aistudio'),
 ];
 
 const FRAME_SEARCH_DIRS = [
   path.resolve(process.cwd(), 'public', 'assets', 'frames'),
   path.resolve(process.cwd(), 'dist', 'assets', 'frames'),
+  path.resolve(MODULE_DIR, 'assets', 'frames'),
+  path.resolve(MODULE_DIR, '..', 'public', 'assets', 'frames'),
+  path.resolve(MODULE_DIR, '..', '..', 'public', 'assets', 'frames'),
 ];
 
 function findExistingFile(dirs: string[], filename: string): string | null {

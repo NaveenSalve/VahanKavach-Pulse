@@ -66,19 +66,46 @@ export function VideoAnalysisPlayer({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [showOverlay, setShowOverlay] = useState(true);
 
-  const [videoError, setVideoError] = useState(false);
+const BUNDLED_VIDEO_URLS: Record<string, string> = {
+  'ua_detrac_48bedf6f.mp4': '/assets/aistudio/ua_detrac_48bedf6f.mp4',
+  'scooter_accident_cctv.mp4':
+    '/assets/aistudio/SaveInta.com_AQPl4xqMkJcwmu_KkKFQC6CrnxJrWu5_e0yJTKEaibm2IwGSIa_hCsR9PVWaiDW9gyTBC5cHho-lBkdVzhlYMS7r_lWNHB4VoTZ0wb7uueALhg_5fd7c58a.mp4',
+  'junction_two_wheeler_crash.mp4':
+    '/assets/aistudio/WhatsApp_Video_2026-12-25_at_6.44.04_PM_9495c50d.mp4',
+};
 
-  const videoUrl = session?.video?.streamUrl || null;
-  const posterUrl = session?.video?.thumbnailUrl || undefined;
-  const fileMissing = Boolean(session?.video && session.video.fileAvailable === false);
+const BUNDLED_THUMB_URLS: Record<string, string> = {
+  'ua_detrac_48bedf6f.mp4': '/assets/frames/vid_3cd301ad62d2_thumb.jpg',
+  'scooter_accident_cctv.mp4': '/assets/frames/vid_dd459e2516f8_thumb.jpg',
+  'junction_two_wheeler_crash.mp4': '/assets/frames/vid_069dc6a705f4_thumb.jpg',
+};
+
+  const [videoError, setVideoError] = useState(false);
+  const [useStaticFallback, setUseStaticFallback] = useState(false);
+
+  const primaryVideoUrl = session?.video?.streamUrl || null;
+  const fallbackVideoUrl = session?.video?.originalName
+    ? BUNDLED_VIDEO_URLS[session.video.originalName] || null
+    : null;
+  const videoUrl = useStaticFallback && fallbackVideoUrl ? fallbackVideoUrl : primaryVideoUrl || fallbackVideoUrl;
+  const posterUrl =
+    (useStaticFallback && session?.video?.originalName
+      ? BUNDLED_THUMB_URLS[session.video.originalName]
+      : undefined) ||
+    session?.video?.thumbnailUrl ||
+    (session?.video?.originalName ? BUNDLED_THUMB_URLS[session.video.originalName] : undefined);
+  const fileMissing = Boolean(
+    session?.video && session.video.fileAvailable === false && !fallbackVideoUrl
+  );
   const canPlayVideo = Boolean(videoUrl && !fileMissing && !videoError);
 
   useEffect(() => {
     setVideoError(false);
+    setUseStaticFallback(false);
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(session?.video?.durationSec || 0);
-  }, [videoUrl, session?.video?.durationSec]);
+  }, [primaryVideoUrl, session?.video?.durationSec]);
 
   // Group detections by sampled timestamp so overlay finds nearest analyzed frame immediately
   const frameBuckets = useMemo(() => {
@@ -456,6 +483,10 @@ export function VideoAnalysisPlayer({
                   setCurrentTime(0);
                 }}
                 onError={() => {
+                  if (!useStaticFallback && fallbackVideoUrl && videoUrl !== fallbackVideoUrl) {
+                    setUseStaticFallback(true);
+                    return;
+                  }
                   setVideoError(true);
                   setIsPlaying(false);
                 }}

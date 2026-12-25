@@ -176,23 +176,61 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  const refreshCatalog = useCallback(async () => {
+  type StaticBundleEntry = {
+    session: AnalysisSession;
+    video: VideoFileRecord;
+    metrics: SessionMetrics;
+    detections: DetectionRecord[];
+    events: SafetyEvent[];
+    incidents: IncidentRecord[];
+    heatmap: HeatmapData;
+  };
+  const staticSnapshotRef = useRef<StaticBundleEntry[] | null>(null);
+
+  const loadStaticFallback = useCallback(async () => {
     try {
-      const [h, sessList, vidList] = await Promise.all([
-        api.health(),
-        api.listSessions(),
-        api.listVideos(),
-      ]);
-      setBackendOnline(Boolean(h.ok));
+      const res = await fetch('/assets/preanalyzed_snapshot.json');
+      if (!res.ok) return false;
+      const data = (await res.json()) as { sessions?: StaticBundleEntry[] };
+      const list = Array.isArray(data.sessions) ? data.sessions : [];
+      if (list.length === 0) return false;
+      staticSnapshotRef.current = list;
+      setSessions(list.map((e) => e.session));
+      setVideos(list.map((e) => e.video));
+      setActiveSessionId((prev) => prev || list[0].session.id);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const refreshCatalog = useCallback(async () => {
+    const [hRes, sRes, vRes] = await Promise.allSettled([
+      api.health(),
+      api.listSessions(),
+      api.listVideos(),
+    ]);
+
+    const okHealth = hRes.status === 'fulfilled' && Boolean(hRes.value.ok);
+    const sessList = sRes.status === 'fulfilled' && Array.isArray(sRes.value) ? sRes.value : [];
+    const vidList = vRes.status === 'fulfilled' && Array.isArray(vRes.value) ? vRes.value : [];
+
+    setBackendOnline(okHealth);
+
+    if (sessList.length > 0) {
+      staticSnapshotRef.current = null;
       setSessions(sessList);
       setVideos(vidList);
       const defaultSession =
         sessList.find((s) => s.video?.fileAvailable !== false) || sessList[0] || null;
       setActiveSessionId((prev) => prev || defaultSession?.id || null);
-    } catch {
-      setBackendOnline(false);
+      return;
     }
-  }, []);
+
+    // Backend unreachable (e.g. static deploy without Node/DB) OR returned empty list:
+    // display the exact real pre-analyzed videos bundled under /assets/.
+    await loadStaticFallback();
+  }, [loadStaticFallback]);
 
   useEffect(() => {
     void refreshCatalog();
@@ -200,6 +238,19 @@ export default function App() {
 
   const loadSessionBundle = useCallback(
     async (sessionId: string, cat = heatmapCategory) => {
+      if (staticSnapshotRef.current) {
+        const entry = staticSnapshotRef.current.find((e) => e.session.id === sessionId);
+        if (entry) {
+          setActiveSession(entry.session);
+          setMetrics(entry.metrics);
+          setDetections(entry.detections);
+          setEvents(entry.events);
+          setIncidents(entry.incidents);
+          setHeatmap(entry.heatmap);
+          setSosLog([]);
+          return;
+        }
+      }
       try {
         const [sess, m, dets, evts, incs, hm, sLog] = await Promise.all([
           api.getSession(sessionId),
@@ -222,7 +273,15 @@ export default function App() {
           return exists ? prev.map((s) => (s.id === sess.id ? sess : s)) : [sess, ...prev];
         });
       } catch {
-        // leave existing state intact if transient error occurs
+        const entry = staticSnapshotRef.current?.find((e) => e.session.id === sessionId);
+        if (entry) {
+          setActiveSession(entry.session);
+          setMetrics(entry.metrics);
+          setDetections(entry.detections);
+          setEvents(entry.events);
+          setIncidents(entry.incidents);
+          setHeatmap(entry.heatmap);
+        }
       }
     },
     [heatmapCategory]
