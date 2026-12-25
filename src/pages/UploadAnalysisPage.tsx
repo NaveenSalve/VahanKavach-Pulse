@@ -99,6 +99,10 @@ export function UploadAnalysisPage({
     setCameraMode(mode);
     setCameraView(mode === 'roadside' ? 'junction_cctv' : 'dashcam_front');
     if (mode === 'roadside' && activeTool === 'blindzone') setActiveTool('none');
+    if (mode === 'in_vehicle') {
+      setCalEnabled(false);
+      if (activeTool === 'calibration') setActiveTool('none');
+    }
   };
 
   const handleFile = async (file: File) => {
@@ -766,16 +770,25 @@ export function UploadAnalysisPage({
 
           {/* Calibration */}
           <div className="pt-3 border-t border-sky-500/20 space-y-2.5">
-            <label className="flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
+            <label
+              className={`flex items-center gap-2 text-xs font-semibold ${
+                cameraMode === 'in_vehicle' ? 'text-slate-500 cursor-not-allowed' : 'text-white cursor-pointer'
+              }`}
+            >
               <input
                 type="checkbox"
-                checked={calEnabled}
+                checked={cameraMode !== 'in_vehicle' && calEnabled}
+                disabled={cameraMode === 'in_vehicle'}
                 onChange={(e) => setCalEnabled(e.target.checked)}
                 className="rounded accent-cyan-400"
               />
               Enable Calibrated Speed (km/h)
             </label>
-            {calEnabled ? (
+            {cameraMode === 'in_vehicle' ? (
+              <p className="text-[11px] text-amber-300 pl-5">
+                Moving camera mode: stationary road-plane calibration and physical km/h speed are disabled because ego-motion invalidates fixed-plane geometry.
+              </p>
+            ) : calEnabled ? (
               <div className="pl-5 space-y-2.5">
                 <div className="grid grid-cols-2 gap-2">
                   <button

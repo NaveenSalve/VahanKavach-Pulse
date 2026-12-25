@@ -1,16 +1,34 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { MAX_SAMPLE_FRAMES, PATHS, resolveConfinedPath, resolveSafeNestedPath } from '../config.ts';
+import { PATHS, resolveConfinedPath, resolveSafeNestedPath } from '../config.ts';
 import { getDb, mapConfigRow, mapEventRow, mapVideoRow } from '../database/db.ts';
 import { extractFrameJpeg } from '../vision/media.ts';
-import { detectObjectsInFrame } from '../vision/detector.ts';
-import { MultiObjectTracker, type TrackedDetection } from '../vision/tracker.ts';
+import { analyzeSessionFrameQuality } from '../vision/frameQuality.ts';
+import { buildUniformSampleTimestamps } from '../vision/sampling.ts';
+import { runDenseTemporalDecode } from '../vision/denseDecoder.ts';
+import {
+  DEFAULT_RTDETR_MODEL,
+  detectFrameViaLocalWorker,
+  LocalCvError,
+} from '../vision/localDetectorClient.ts';
+import { ByteTracker } from '../vision/byteTracker.ts';
+import {
+  computeTrackContinuityScore,
+  type TrackedDetection,
+} from '../vision/tracker.ts';
 import { computeSpeeds, validateCalibration } from '../analytics/speed.ts';
 import { detectLineCrossings } from '../analytics/trajectory.ts';
 import { detectBlindZoneOccupancy, isBlindZoneSupported } from '../analytics/zones.ts';
-import { evaluateRiskEvents, type VisualIncidentCueInput } from '../analytics/riskEngine.ts';
+import { evaluateRiskEvents } from '../analytics/riskEngine.ts';
 import { computeSessionMetrics } from './metrics.ts';
 import { wsHub } from './wsHub.ts';
+import type {
+  CameraMotionDiagnostics,
+  ProcessingCoverageDiagnostics,
+} from '../../src/types/api.ts';
+
+/** Re-exported baseline uniform sampler for backwards compatibility & comparisons. */
+export const buildSampleTimestamps = buildUniformSampleTimestamps;
 
 function updateSessionState(
   sessionId: string,
@@ -25,6 +43,12 @@ function updateSessionState(
     errorMessage?: string | null;
     limitations?: string[];
     referenceFramePath?: string | null;
+    speedQuality?: Record<string, unknown>;
+    engineType?: 'local_cv' | 'legacy_gemini';
+    modelVersion?: string | null;
+    trackerType?: 'bytetrack' | 'iou_centroid';
+    processingCoverage?: ProcessingCoverageDiagnostics;
+    cameraMotion?: CameraMotionDiagnostics;
     completedAt?: string | null;
   }
 ): void {
@@ -72,6 +96,30 @@ function updateSessionState(
     updates.push('reference_frame_path = ?');
     values.push(fields.referenceFramePath);
   }
+  if (fields.speedQuality !== undefined) {
+    updates.push('speed_quality_json = ?');
+    values.push(JSON.stringify(fields.speedQuality));
+  }
+  if (fields.engineType !== undefined) {
+    updates.push('engine_type = ?');
+    values.push(fields.engineType);
+  }
+  if (fields.modelVersion !== undefined) {
+    updates.push('model_version = ?');
+    values.push(fields.modelVersion);
+  }
+  if (fields.trackerType !== undefined) {
+    updates.push('tracker_type = ?');
+    values.push(fields.trackerType);
+  }
+  if (fields.processingCoverage !== undefined) {
+    updates.push('processing_coverage_json = ?');
+    values.push(JSON.stringify(fields.processingCoverage));
+  }
+  if (fields.cameraMotion !== undefined) {
+    updates.push('camera_motion_json = ?');
+    values.push(JSON.stringify(fields.cameraMotion));
+  }
   if (fields.completedAt !== undefined) {
     updates.push('completed_at = ?');
     values.push(fields.completedAt);
@@ -82,29 +130,21 @@ function updateSessionState(
 }
 
 /**
- * Computes evenly spaced timestamps across a video clip for responsive frame analysis.
+ * Executes the Gemini-free Local Computer Vision analysis pipeline:
+ *   FFmpeg Dense Continuous Decode -> Global Camera Motion Estimation
+ *   -> Local RT-DETR Worker Detection (Apache-2.0, localhost only)
+ *   -> ByteTrack Two-Stage + Kalman Tracking (MIT)
+ *   -> Optical-Flow / Velocity Propagation (explicitly tagged 'motion_propagated')
+ *   -> Homography Speed Engine (observed detections only)
+ *   -> Crossing, Blind-Zone & Risk Candidate Engines
+ *
+ * ZERO cloud/Gemini API calls. Never falls back to Demo Mode or fabricated detections.
  */
-function buildSampleTimestamps(durationSec: number, sampleFrames: number): number[] {
-  const count = Math.max(3, Math.min(MAX_SAMPLE_FRAMES, Math.round(sampleFrames || 8)));
-  if (durationSec <= 1.2) {
-    return [Number((durationSec * 0.25).toFixed(2)), Number((durationSec * 0.75).toFixed(2))];
-  }
-  const margin = Math.min(0.4, durationSec * 0.05);
-  const start = margin;
-  const end = Math.max(start + 0.2, durationSec - margin);
-  const step = count > 1 ? (end - start) / (count - 1) : 0;
-  const out: number[] = [];
-  for (let i = 0; i < count; i++) {
-    out.push(Number((start + step * i).toFixed(2)));
-  }
-  return out;
-}
-
-/**
- * Executes the real end-to-end video analysis pipeline asynchronously in the background.
- * Never fabricates detections or falls back to fake data on error.
- */
-export async function runAnalysisPipeline(sessionId: string): Promise<void> {
+export async function runAnalysisPipeline(
+  sessionId: string,
+  options?: { analysisFps?: number; maxDetectorIntervalSec?: number }
+): Promise<void> {
+  const pipelineStartMs = Date.now();
   const db = getDb();
   const sessionRow = db
     .prepare('SELECT * FROM analysis_sessions WHERE id = ?')
@@ -137,28 +177,41 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
   const config = mapConfigRow(configRow);
   const videoPath = resolveConfinedPath(PATHS.videos, video.storedName);
 
+  const analysisFps = Math.max(1, Math.min(15, Number(options?.analysisFps || process.env.ANALYSIS_FPS || 4)));
+  const maxDetectorIntervalSec = Math.max(
+    0.25,
+    Math.min(2.0, Number(options?.maxDetectorIntervalSec || process.env.MAX_DETECTOR_INTERVAL_SEC || 0.75))
+  );
+
   const limitations: string[] = [
-    'Analysis runs on prerecorded video uploads, not a live CCTV stream.',
-    `Sampled frame inference (${Math.max(3, Math.min(MAX_SAMPLE_FRAMES, config.sampleFrames || 8))} frames across ${video.durationSec}s) may miss brief sub-second events between samples.`,
+    'Local Gemini-free CV pipeline: prerecorded video analysis (zero cloud API calls).',
+    `Pretrained RT-DETR (${DEFAULT_RTDETR_MODEL}, Apache-2.0) detects 6 road-user classes only (car, motorcycle, bus, truck, bicycle, person). It does NOT natively classify fallen riders or collisions.`,
+    'Motion-propagated estimates between detector keyframes are explicitly flagged and excluded from confirmed speed/evidence calculations.',
     'Bounding-box overlap is never treated as a confirmed collision; operator review is required.',
-    'Time-to-Collision (TTC) is unavailable without validated 3D camera geometry and depth.',
+    'Time-to-Collision (TTC) is unavailable without validated 3D camera depth.',
   ];
 
-  const calValidation = validateCalibration(config.calibration, video.width, video.height);
-  const validCal = calValidation.valid;
-  if (!validCal) {
+  const isMovingCamera = config.cameraMode === 'in_vehicle';
+  const rawCalValidation = validateCalibration(config.calibration, video.width, video.height);
+  const validCal = !isMovingCamera && rawCalValidation.valid;
+
+  if (isMovingCamera) {
     limitations.push(
-      `CALIBRATION REQUIRED: ${calValidation.reason} Only relative pixel displacement (px/s) is reported.`
+      'MOVING CAMERA: Stationary-camera road-plane homography and physical speed (km/h) are disabled in In-Vehicle mode.'
+    );
+  } else if (!validCal) {
+    limitations.push(
+      `CALIBRATION REQUIRED: ${rawCalValidation.reason} Only relative pixel displacement (px/s) is reported.`
     );
   } else {
     limitations.push(
-      `${calValidation.reason} Assumes flat road plane and stationary camera angle; perspective foreshortening limits accuracy.`
+      `${rawCalValidation.reason} Assumes flat road plane and stationary camera angle.`
     );
   }
 
   if (!isBlindZoneSupported(config.cameraMode, config.cameraView)) {
     limitations.push(
-      'Blind-zone monitoring is disabled because it requires In-Vehicle mode with a side_left, side_right, or rear camera view and configured zone polygons.'
+      'Blind-zone monitoring is disabled (requires In-Vehicle mode with side_left, side_right, or rear view).'
     );
   }
 
@@ -166,8 +219,10 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
     updateSessionState(sessionId, {
       status: 'processing',
       progress: 5,
-      currentStage: 'Sampling frames with FFmpeg',
+      currentStage: `Dense FFmpeg decode (${analysisFps} fps) & camera-motion scan`,
       isCalibrated: validCal,
+      engineType: 'local_cv',
+      trackerType: 'bytetrack',
       limitations,
       errorMessage: null,
     });
@@ -176,115 +231,173 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
       sessionId,
       status: 'processing',
       progress: 5,
-      stage: 'Sampling frames with FFmpeg',
+      stage: `Dense FFmpeg decode (${analysisFps} fps) & camera-motion scan`,
     });
 
-    const timestamps = buildSampleTimestamps(video.durationSec, config.sampleFrames);
-    updateSessionState(sessionId, { framesTotal: timestamps.length });
+    // Step 1: Real dense continuous FFmpeg decoding + global camera motion estimation
+    const denseResult = await runDenseTemporalDecode(videoPath, video.durationSec, video.fps, {
+      analysisFps,
+      maxDetectorIntervalSec,
+      flowWidth: 160,
+      flowHeight: 90,
+      maxDecodedFrames: 360,
+      cameraMode: config.cameraMode,
+    });
 
+    if (denseResult.coverage.gapWarning) {
+      limitations.push(`TEMPORAL COVERAGE WARNING: ${denseResult.coverage.gapWarning}`);
+    }
+    if (denseResult.cameraMotion.isLikelyMoving && !isMovingCamera) {
+      limitations.push(
+        `CAMERA MOTION DETECTED: ${denseResult.cameraMotion.stabilizationNote}`
+      );
+    }
+
+    // Persist real measured dense decoding coverage & camera motion IMMEDIATELY so diagnostics survive worker errors
+    updateSessionState(sessionId, {
+      progress: 22,
+      currentStage: `Decoded ${denseResult.coverage.decodedFrames} frames; extracting ${denseResult.detectorTimestamps.length} RT-DETR keyframes`,
+      framesTotal: denseResult.detectorTimestamps.length,
+      processingCoverage: denseResult.coverage,
+      cameraMotion: denseResult.cameraMotion,
+      limitations,
+    });
+
+    // Step 2: Extract JPEG keyframes at dense detector timestamps (bounded by maxDetectorIntervalSec)
     const extractedFrames: Array<{ frameIndex: number; ts: number; filename: string; fullPath: string }> = [];
-    for (let i = 0; i < timestamps.length; i++) {
-      const ts = timestamps[i];
-      const fname = `${sessionId}_f${String(extractedFrames.length).padStart(2, '0')}.jpg`;
+    for (let i = 0; i < denseResult.detectorTimestamps.length; i++) {
+      const ts = denseResult.detectorTimestamps[i];
+      const fname = `${sessionId}_f${String(extractedFrames.length).padStart(3, '0')}.jpg`;
       try {
         await extractFrameJpeg(videoPath, ts, fname, 960);
         extractedFrames.push({
-          frameIndex: extractedFrames.length,
+          frameIndex: i,
           ts,
           filename: fname,
           fullPath: resolveSafeNestedPath(PATHS.frames, fname),
         });
       } catch {
-        // Container duration can slightly exceed video stream EOF; skip trailing out-of-range sample
+        // Container duration can slightly exceed video stream EOF
       }
     }
+
     if (extractedFrames.length < 2) {
       throw new Error('Could not extract enough readable video frames from this file.');
     }
-    updateSessionState(sessionId, { framesTotal: extractedFrames.length });
 
-    const referenceFramePath = extractedFrames[Math.floor(extractedFrames.length / 2)]?.filename || extractedFrames[0]?.filename || null;
+    const referenceFramePath =
+      extractedFrames[Math.floor(extractedFrames.length / 2)]?.filename || extractedFrames[0]?.filename || null;
     updateSessionState(sessionId, {
-      progress: 18,
-      currentStage: 'Running object detection & tracking',
+      progress: 30,
+      currentStage: 'Running local RT-DETR object detection & ByteTrack',
       referenceFramePath,
+      framesTotal: extractedFrames.length,
     });
 
-    const tracker = new MultiObjectTracker();
-    const allTracked: TrackedDetection[] = [];
-    const perFrameResults = new Array<Awaited<ReturnType<typeof detectObjectsInFrame>>>(
-      extractedFrames.length
-    );
+    // Step 3: Local RT-DETR worker inference (zero Gemini / zero external cloud calls)
+    const tracker = new ByteTracker({
+      highThresh: 0.5,
+      lowThresh: 0.15,
+      newTrackThresh: 0.52,
+      maxMissedFrames: 6,
+      maxTrackAgeSec: 6.0,
+      minConfirmHits: 1,
+    });
 
-    // Run independent frame detections with bounded concurrency (2) to stay polite to rate limits
-    const concurrency = Math.min(2, extractedFrames.length);
-    let nextIdx = 0;
+    const allTracked: TrackedDetection[] = [];
+    let totalDetectorMs = 0;
+    let detectedModelVersion = DEFAULT_RTDETR_MODEL;
     let completedCount = 0;
 
-    const worker = async () => {
-      while (nextIdx < extractedFrames.length) {
-        const currentIdx = nextIdx++;
-        const frame = extractedFrames[currentIdx];
-        const analysisResult = await detectObjectsInFrame(
-          frame.fullPath,
-          config.cameraMode,
-          config.cameraView
-        );
-        perFrameResults[currentIdx] = analysisResult;
-        completedCount++;
-
-        const progress = 18 + Math.round((completedCount / extractedFrames.length) * 58);
-        updateSessionState(sessionId, {
-          progress,
-          currentStage: `Detected frame ${completedCount} / ${extractedFrames.length} (${frame.ts.toFixed(1)}s)`,
-          currentTimestampSec: frame.ts,
-          framesProcessed: completedCount,
-        });
-
-        wsHub.broadcast(sessionId, {
-          type: 'progress',
-          sessionId,
-          status: 'processing',
-          progress,
-          stage: `Detected frame ${completedCount} / ${extractedFrames.length} at ${frame.ts.toFixed(1)}s (${analysisResult.detections.length} objects)`,
-          currentTimestampSec: frame.ts,
-          framesProcessed: completedCount,
-          framesTotal: extractedFrames.length,
-        });
-      }
-    };
-
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-    // Associate tracking IDs strictly in chronological frame order & collect real visual incident cues
-    const visualIncidentCues: VisualIncidentCueInput[] = [];
     for (let i = 0; i < extractedFrames.length; i++) {
       const frame = extractedFrames[i];
-      const result = perFrameResults[i];
-      const tracked = tracker.update(frame.frameIndex, frame.ts, result?.detections || []);
-      allTracked.push(...tracked);
-      if (result?.incidentCue && result.incidentCue.detected && result.incidentCue.cueType !== 'none') {
-        visualIncidentCues.push({
-          timestampSec: frame.ts,
-          cueType: result.incidentCue.cueType,
-          severity: result.incidentCue.severity,
-          confidence: result.incidentCue.confidence,
-          summary: result.incidentCue.summary,
+      const detResult = await detectFrameViaLocalWorker(frame.fullPath, {
+        lowConfidenceThreshold: 0.15,
+        timeoutMs: 12000,
+      });
+      totalDetectorMs += detResult.inferenceLatencyMs;
+      detectedModelVersion = detResult.modelVersion;
+
+      // Match global camera-motion confidence for this timestamp
+      const nearestDense = denseResult.frames.find((f) => Math.abs(f.timestampSec - frame.ts) <= 0.5 / analysisFps + 0.05);
+      const camMotionConf = nearestDense?.globalMotion?.confidence ?? denseResult.cameraMotion.avgConfidence;
+
+      const observedTracked = tracker.update(frame.frameIndex, frame.ts, detResult.detections);
+      for (const tr of observedTracked) {
+        allTracked.push({
+          ...tr,
+          positionStatus: 'observed',
+          isInterpolated: false,
+          detectorLatencyMs: detResult.inferenceLatencyMs,
+          modelVersion: detResult.modelVersion,
+          cameraMotionConfidence: camMotionConf,
         });
       }
+
+      // Generate explicit 'motion_propagated' predictions for intermediate decoded timestamps (visual continuity only)
+      const nextDetTs = extractedFrames[i + 1]?.ts;
+      if (nextDetTs !== undefined) {
+        const intermediateFrames = denseResult.frames.filter(
+          (f) => f.timestampSec > frame.ts + 0.05 && f.timestampSec < nextDetTs - 0.05
+        );
+        for (const mf of intermediateFrames.slice(0, 3)) {
+          const prop = tracker.predictBetweenDetectorFrames(mf.frameIndex, mf.timestampSec);
+          for (const p of prop) {
+            allTracked.push({
+              ...p,
+              positionStatus: 'motion_propagated',
+              isInterpolated: false,
+              modelVersion: detResult.modelVersion,
+              cameraMotionConfidence: mf.globalMotion?.confidence ?? null,
+            });
+          }
+        }
+      }
+
+      completedCount++;
+      const progress = 30 + Math.round((completedCount / extractedFrames.length) * 48);
+      updateSessionState(sessionId, {
+        progress,
+        currentStage: `RT-DETR frame ${completedCount}/${extractedFrames.length} (${frame.ts.toFixed(2)}s, ${detResult.inferenceLatencyMs.toFixed(0)}ms)`,
+        currentTimestampSec: frame.ts,
+        framesProcessed: completedCount,
+        modelVersion: detectedModelVersion,
+      });
+      wsHub.broadcast(sessionId, {
+        type: 'progress',
+        sessionId,
+        status: 'processing',
+        progress,
+        stage: `RT-DETR frame ${completedCount}/${extractedFrames.length} (${detResult.detections.length} objs)`,
+        currentTimestampSec: frame.ts,
+        framesProcessed: completedCount,
+        framesTotal: extractedFrames.length,
+      });
     }
 
-    // Analytics stage
+    // Update final coverage telemetry with real detector timings
+    const endToEndMs = Math.max(1, Date.now() - pipelineStartMs);
+    denseResult.coverage.totalDetectorMs = Math.round(totalDetectorMs);
+    denseResult.coverage.avgDetectorLatencyMs =
+      completedCount > 0 ? Number((totalDetectorMs / completedCount).toFixed(1)) : null;
+    denseResult.coverage.detectorFps =
+      totalDetectorMs > 0 ? Number(((completedCount / totalDetectorMs) * 1000).toFixed(2)) : null;
+    denseResult.coverage.endToEndFps = Number(
+      ((denseResult.coverage.decodedFrames / endToEndMs) * 1000).toFixed(2)
+    );
+
+    // Step 4: Generic frame luminance quality check
+    const frameQuality = await analyzeSessionFrameQuality(extractedFrames);
+    const dimmedTimestamps = extractedFrames
+      .filter((f) => Boolean(frameQuality.byFilename.get(f.filename)?.isDimmedOverlay))
+      .map((f) => f.ts);
+
+    // Step 5: Analytics strictly on observed detections for speed/blind-zone/risk integrity
     updateSessionState(sessionId, {
-      progress: 82,
+      progress: 84,
       currentStage: 'Computing speed, crossings, blind zones & risk candidates',
-    });
-    wsHub.broadcast(sessionId, {
-      type: 'progress',
-      sessionId,
-      status: 'processing',
-      progress: 82,
-      stage: 'Computing speed, crossings, blind zones & risk candidates',
+      processingCoverage: denseResult.coverage,
+      cameraMotion: denseResult.cameraMotion,
     });
 
     const speedResult = computeSpeeds(
@@ -292,28 +405,36 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
       config.calibration,
       config.speedLimitKmh,
       video.width,
-      video.height
+      video.height,
+      { isMovingCamera: isMovingCamera || denseResult.cameraMotion.isLikelyMoving }
     );
 
-    const crossingEvents = detectLineCrossings(speedResult.detectionsWithSpeed, config.crossingLine);
+    const observedOnly = speedResult.detectionsWithSpeed.filter(
+      (d) => d.positionStatus === 'observed' && !d.isInterpolated
+    );
+    const crossingEvents = detectLineCrossings(observedOnly, config.crossingLine);
     const zoneEvents = detectBlindZoneOccupancy(
-      speedResult.detectionsWithSpeed,
+      observedOnly,
       config.cameraMode,
       config.cameraView,
       config.blindZones
     );
 
+    // NOTE: Pretrained COCO RT-DETR emits no crash/fall cue label; risk engine operates strictly on tracked motion & geometry.
     const riskCandidates = evaluateRiskEvents({
-      detections: speedResult.detectionsWithSpeed,
+      detections: observedOnly,
       speedEvents: speedResult.speedEvents,
       crossingEvents,
       zoneEvents,
-      visualIncidentCues,
+      visualIncidentCues: [],
       isCalibrated: speedResult.isCalibrated,
       speedLimitKmh: config.speedLimitKmh,
+      frameWidth: video.width,
+      frameHeight: video.height,
+      dimmedTimestamps,
+      isMovingCamera: isMovingCamera || denseResult.cameraMotion.isLikelyMoving,
     });
 
-    // Helper: pick closest extracted frame filename for event evidence thumbnail
     const findEvidenceFrame = (ts: number): string | null => {
       if (!extractedFrames.length) return null;
       let best = extractedFrames[0];
@@ -328,16 +449,15 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
       return best.filename;
     };
 
-    // Persist tracks, detections, speed_events, zone_events, risk_events, incidents in SQLite
     const nowIso = new Date().toISOString();
-
     const insertDet = db.prepare(
       `INSERT INTO detections
-       (session_id, frame_index, timestamp_sec, track_id, object_class, confidence, ymin, xmin, ymax, xmax, center_x, center_y, speed_kmh, pixel_speed_px_per_sec, source_label)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (session_id, frame_index, timestamp_sec, track_id, object_class, confidence, ymin, xmin, ymax, xmax, center_x, center_y, speed_kmh, pixel_speed_px_per_sec, source_label, is_interpolated, speed_rejected_reason, position_status, association_confidence, detector_latency_ms, model_version, camera_motion_confidence)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     for (const d of speedResult.detectionsWithSpeed) {
+      const posStatus = d.positionStatus || (d.isInterpolated ? 'interpolated' : 'observed');
       insertDet.run(
         sessionId,
         d.frameIndex,
@@ -353,11 +473,19 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
         d.centerY,
         d.speedKmh,
         d.pixelSpeedPxPerSec,
-        d.sourceLabel || null
+        d.sourceLabel || null,
+        posStatus === 'interpolated' ? 1 : 0,
+        d.speedRejectedReason || null,
+        posStatus,
+        d.associationConfidence ?? null,
+        d.detectorLatencyMs ?? null,
+        d.modelVersion ?? detectedModelVersion,
+        d.cameraMotionConfidence ?? null
       );
     }
 
-    // Aggregate tracks
+    // Aggregate tracks with continuity, association confidence & propagation diagnostics
+    const speedDiagByTrack = new Map(speedResult.quality.perTrack.map((p) => [p.trackId, p]));
     const trackMap = new Map<number, typeof speedResult.detectionsWithSpeed>();
     for (const d of speedResult.detectionsWithSpeed) {
       const arr = trackMap.get(d.trackId) || [];
@@ -367,18 +495,40 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
 
     const insertTrack = db.prepare(
       `INSERT INTO tracks
-       (session_id, track_id, object_class, first_timestamp_sec, last_timestamp_sec, frame_count, avg_confidence, max_speed_kmh, avg_pixel_speed, points_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (session_id, track_id, object_class, first_timestamp_sec, last_timestamp_sec, frame_count, avg_confidence, max_speed_kmh, avg_pixel_speed, points_json, accepted_speed_samples, rejected_speed_samples, stationary_samples, speed_rejection_counts_json, last_speed_rejection_reason, continuity_score, uncertain_associations, avg_association_confidence, propagated_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     for (const [trackId, list] of trackMap.entries()) {
       list.sort((a, b) => a.timestampSec - b.timestampSec);
-      const avgConf = list.reduce((acc, x) => acc + x.confidence, 0) / list.length;
-      const validSpeeds = list.map((x) => x.speedKmh).filter((v): v is number => v !== null);
+      const observed = list.filter((x) => (x.positionStatus || 'observed') === 'observed' && !x.isInterpolated);
+      const propagatedCount = list.filter((x) => x.positionStatus === 'motion_propagated').length;
+      const avgConf = observed.length
+        ? observed.reduce((acc, x) => acc + x.confidence, 0) / observed.length
+        : 0;
+      const assocVals = observed
+        .map((x) => x.associationConfidence)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      const avgAssoc = assocVals.length
+        ? Number((assocVals.reduce((a, b) => a + b, 0) / assocVals.length).toFixed(3))
+        : null;
+      const validSpeeds = observed
+        .map((x) => x.speedKmh)
+        .filter((v): v is number => v !== null && v > 0);
       const maxSpd = validSpeeds.length ? Math.max(...validSpeeds) : null;
-      const validPx = list.map((x) => x.pixelSpeedPxPerSec).filter((v): v is number => v !== null);
+      const validPx = observed
+        .map((x) => x.pixelSpeedPxPerSec)
+        .filter((v): v is number => v !== null && v > 0);
       const avgPx = validPx.length ? validPx.reduce((a, b) => a + b, 0) / validPx.length : null;
-      const pts = list.map((x) => ({ x: x.centerX, y: x.centerY, t: x.timestampSec }));
+      const pts = list.map((x) => ({
+        x: x.centerX,
+        y: x.centerY,
+        t: x.timestampSec,
+        positionStatus: x.positionStatus || (x.isInterpolated ? 'interpolated' : 'observed'),
+      }));
+      const diag = speedDiagByTrack.get(trackId);
+      const continuityScore = computeTrackContinuityScore(observed);
+      const uncertainCount = observed.filter((x) => Boolean(x.uncertainAssociation)).length;
 
       insertTrack.run(
         sessionId,
@@ -386,11 +536,20 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
         list[0].objectClass,
         list[0].timestampSec,
         list[list.length - 1].timestampSec,
-        list.length,
+        observed.length,
         Number(avgConf.toFixed(3)),
         maxSpd !== null ? Number(maxSpd.toFixed(1)) : null,
         avgPx !== null ? Number(avgPx.toFixed(1)) : null,
-        JSON.stringify(pts)
+        JSON.stringify(pts),
+        diag?.acceptedSamples ?? 0,
+        diag?.rejectedSamples ?? 0,
+        diag?.stationarySamples ?? 0,
+        JSON.stringify(diag?.rejectionCounts ?? {}),
+        diag?.lastRejectionReason ?? null,
+        continuityScore,
+        uncertainCount,
+        avgAssoc,
+        propagatedCount
       );
     }
 
@@ -437,7 +596,6 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
        (id, session_id, category, severity, timestamp_sec, title, reason, involved_track_ids_json, measurements_json, rule_status, confidence, evidence_path, review_status, review_note, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?)`
     );
-
     const insertIncident = db.prepare(
       `INSERT INTO incidents
        (id, session_id, event_id, timestamp_sec, severity, title, reason, involved_track_ids_json, evidence_path, review_status, review_note, created_at, updated_at)
@@ -447,7 +605,6 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
     for (const rc of riskCandidates) {
       const eventId = `evt_${crypto.randomBytes(6).toString('hex')}`;
       const evidencePath = findEvidenceFrame(rc.timestampSec);
-
       insertRiskEvt.run(
         eventId,
         sessionId,
@@ -463,11 +620,9 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
         evidencePath,
         nowIso
       );
-
       if (rc.promoteToIncident) {
-        const incidentId = `inc_${crypto.randomBytes(6).toString('hex')}`;
         insertIncident.run(
-          incidentId,
+          `inc_${crypto.randomBytes(6).toString('hex')}`,
           sessionId,
           eventId,
           rc.timestampSec,
@@ -480,7 +635,6 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
           nowIso
         );
       }
-
       const row = db.prepare('SELECT * FROM risk_events WHERE id = ?').get(eventId) as Record<string, unknown>;
       wsHub.broadcast(sessionId, {
         type: 'event',
@@ -489,14 +643,37 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
       });
     }
 
-    const doneIso = new Date().toISOString();
+    const speedQuality = {
+      acceptedSamples: speedResult.quality.acceptedSamples,
+      rejectedSamples: speedResult.quality.rejectedSamples,
+      stationarySamples: speedResult.quality.stationarySamples,
+      rejectionCounts: speedResult.quality.rejectionCounts,
+      calibrationMode: speedResult.calibrationMode,
+      calibrationValid: speedResult.isCalibrated,
+      calibrationReason: speedResult.calibrationReason,
+      isMovingCamera: isMovingCamera || denseResult.cameraMotion.isLikelyMoving,
+      confidence: !speedResult.isCalibrated
+        ? 'unavailable'
+        : speedResult.calibrationMode === 'homography_4pt' && speedResult.quality.acceptedSamples >= 3
+        ? 'high'
+        : speedResult.quality.acceptedSamples > 0
+        ? 'medium'
+        : 'low',
+    };
+
     updateSessionState(sessionId, {
       status: 'completed',
       progress: 100,
-      currentStage: 'Analysis completed',
+      currentStage: 'Local CV analysis completed',
       currentTimestampSec: video.durationSec,
-      completedAt: doneIso,
+      completedAt: new Date().toISOString(),
       isCalibrated: speedResult.isCalibrated,
+      engineType: 'local_cv',
+      modelVersion: detectedModelVersion,
+      trackerType: 'bytetrack',
+      speedQuality,
+      processingCoverage: denseResult.coverage,
+      cameraMotion: denseResult.cameraMotion,
     });
 
     try {
@@ -511,21 +688,26 @@ export async function runAnalysisPipeline(sessionId: string): Promise<void> {
       sessionId,
       status: 'completed',
       progress: 100,
-      stage: 'Analysis completed',
+      stage: 'Local CV analysis completed',
       metrics,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Unexpected video processing error.';
+    const message =
+      err instanceof LocalCvError
+        ? `[${err.category}] ${err.message}`
+        : err instanceof Error
+        ? err.message
+        : 'Unexpected local CV processing error.';
     updateSessionState(sessionId, {
       status: 'failed',
-      currentStage: 'Processing failed',
+      currentStage: 'Local CV processing failed',
       errorMessage: message,
     });
     wsHub.broadcast(sessionId, {
       type: 'error',
       sessionId,
       status: 'failed',
-      stage: 'Processing failed',
+      stage: 'Local CV processing failed',
       error: message,
     });
   }

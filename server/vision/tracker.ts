@@ -11,6 +11,13 @@ export interface TrackedDetection {
   centerX: number;
   centerY: number;
   sourceLabel?: string;
+  isInterpolated?: boolean;
+  positionStatus?: 'observed' | 'motion_propagated' | 'interpolated';
+  associationConfidence?: number | null;
+  detectorLatencyMs?: number | null;
+  modelVersion?: string | null;
+  cameraMotionConfidence?: number | null;
+  uncertainAssociation?: boolean;
 }
 
 interface ActiveTrack {
@@ -72,7 +79,12 @@ export class MultiObjectTracker {
     const assigned: TrackedDetection[] = [];
 
     // Score candidate pairs — strictly require same object class so IDs never switch class
-    const pairs: Array<{ detIdx: number; trackIdx: number; score: number }> = [];
+    const pairs: Array<{
+      detIdx: number;
+      trackIdx: number;
+      score: number;
+      uncertain: boolean;
+    }> = [];
     for (let d = 0; d < detections.length; d++) {
       const det = detections[d];
       const cDet = centerOf(det.bbox);
@@ -81,11 +93,12 @@ export class MultiObjectTracker {
         if (det.objectClass !== tr.objectClass) continue;
 
         const rawDt = Math.max(0, timestampSec - tr.lastTimestampSec);
-        // Reject impossible scale jumps between consecutive frames (likely different vehicle)
+        // Reject implausible scale jumps between consecutive frames (reduces cross-vehicle swaps)
         const detArea = Math.max(1e-5, (det.bbox.xmax - det.bbox.xmin) * (det.bbox.ymax - det.bbox.ymin));
         const trArea = Math.max(1e-5, (tr.lastBbox.xmax - tr.lastBbox.xmin) * (tr.lastBbox.ymax - tr.lastBbox.ymin));
         const areaRatio = Math.max(detArea / trArea, trArea / detArea);
-        if (areaRatio > 4.2 && computeIoU(det.bbox, tr.lastBbox) < 0.25) continue;
+        const rawIoU = computeIoU(det.bbox, tr.lastBbox);
+        if (areaRatio > 2.2 && rawIoU < 0.25) continue;
 
         // Only extrapolate velocity for short intervals; sparse frame gaps use direct position
         const useVel = rawDt > 0 && rawDt <= 2.5 && tr.hasVelocity;
@@ -104,12 +117,16 @@ export class MultiObjectTracker {
         const iou = computeIoU(det.bbox, predBbox);
         const dist = Math.hypot(cDet.x - predX, cDet.y - predY);
 
-        const maxDist = rawDt > 2.5 ? 0.16 : 0.24;
-        if (dist > maxDist && iou < 0.12) continue;
+        // Tighter spatial gate on sparse intervals (>2.5s) where velocity extrapolation is unreliable
+        const maxDist = rawDt > 2.5 ? 0.11 : 0.24;
+        if (dist > maxDist && iou < 0.14) continue;
 
-        const areaPenalty = Math.min(0.35, Math.max(0, areaRatio - 1.5) * 0.12);
-        const score = iou * 2.5 + Math.max(0, maxDist - dist) * 2.5 - areaPenalty;
-        pairs.push({ detIdx: d, trackIdx: t, score });
+        const areaPenalty = Math.min(0.45, Math.max(0, areaRatio - 1.35) * 0.18);
+        const gapPenalty = rawDt > 2.5 ? 0.18 : 0;
+        const score = iou * 2.5 + Math.max(0, maxDist - dist) * 2.5 - areaPenalty - gapPenalty;
+        const uncertain =
+          rawDt > 2.5 || (iou < 0.08 && dist > 0.09) || (areaRatio > 1.85 && iou < 0.35);
+        pairs.push({ detIdx: d, trackIdx: t, score, uncertain });
       }
     }
 
@@ -161,6 +178,8 @@ export class MultiObjectTracker {
         centerX: c.x,
         centerY: c.y,
         sourceLabel: det.sourceLabel,
+        isInterpolated: false,
+        uncertainAssociation: pair.uncertain,
       });
     }
 
@@ -194,6 +213,8 @@ export class MultiObjectTracker {
         centerX: c.x,
         centerY: c.y,
         sourceLabel: det.sourceLabel,
+        isInterpolated: false,
+        uncertainAssociation: false,
       });
     }
 
@@ -257,9 +278,29 @@ export function interpolateTrackBetweenSamples(
           centerY: Number(((bbox.ymin + bbox.ymax) / 2).toFixed(4)),
           sourceLabel: 'estimated_interpolation',
           isInterpolated: true,
+          uncertainAssociation: true,
         });
       }
     }
   }
   return out.sort((a, b) => a.timestampSec - b.timestampSec || a.trackId - b.trackId);
+}
+
+/**
+ * Computes a lightweight 0..1 track continuity score reflecting frame-span density,
+ * missed gaps, and uncertain associations (1.0 = steady consecutive observations).
+ */
+export function computeTrackContinuityScore(
+  points: Array<{ frameIndex: number; uncertainAssociation?: boolean; isInterpolated?: boolean }>
+): number {
+  const observed = points.filter((p) => !p.isInterpolated);
+  if (observed.length === 0) return 0;
+  if (observed.length === 1) return 0.25;
+  const frames = observed.map((p) => p.frameIndex).sort((a, b) => a - b);
+  const span = Math.max(1, frames[frames.length - 1] - frames[0] + 1);
+  const coverage = Math.min(1, observed.length / span);
+  const uncertainRatio = observed.filter((p) => p.uncertainAssociation).length / observed.length;
+  const lengthBonus = Math.min(1, observed.length / 4);
+  const raw = coverage * 0.55 + lengthBonus * 0.35 + (1 - uncertainRatio) * 0.1 - uncertainRatio * 0.2;
+  return Number(Math.max(0.05, Math.min(1, raw)).toFixed(2));
 }

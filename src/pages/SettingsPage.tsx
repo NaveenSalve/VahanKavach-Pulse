@@ -64,7 +64,7 @@ export function SettingsPage({
         <div className="vk-panel p-5 space-y-2.5">
           <h2 className="font-display text-base font-semibold text-white flex items-center gap-2">
             <HardDrive className="w-4 h-4 text-sky-400" />
-            Processing Runtime
+            Processing Runtime (Local CV — Gemini-Free)
           </h2>
           <div className="text-xs space-y-1.5 text-slate-300">
             <div>
@@ -72,14 +72,28 @@ export function SettingsPage({
               <span className="text-white font-medium">{health?.engine || 'Loading…'}</span>
             </div>
             <div>
-              <span className="text-slate-400">Vision Model Configured: </span>
+              <span className="text-slate-400">Local RT-DETR Worker: </span>
               <span
                 className={
-                  health?.geminiConfigured ? 'text-emerald-300 font-semibold' : 'text-red-300 font-semibold'
+                  health?.localCvReady ? 'text-emerald-300 font-semibold' : 'text-amber-300 font-semibold'
                 }
               >
-                {health ? (health.geminiConfigured ? 'Yes' : 'No (missing server key)') : '…'}
+                {health
+                  ? health.localCvReady
+                    ? `Ready (${health.localCvDevice || 'cpu'}, ${health.localCvPrecision || 'fp32'})`
+                    : `Offline (${health.localCvWorkerUrl || '127.0.0.1:8765'})`
+                  : '…'}
               </span>
+            </div>
+            <div>
+              <span className="text-slate-400">Object Tracker: </span>
+              <span className="text-cyan-300 font-medium">
+                {health?.trackerEngine || 'ByteTrack (MIT) + IoU Baseline'}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-400">Cloud / Gemini API Required: </span>
+              <span className="text-emerald-300 font-semibold">No (legacy sessions remain viewable)</span>
             </div>
             <div>
               <span className="text-slate-400">Max Upload Size: </span>
@@ -95,7 +109,7 @@ export function SettingsPage({
             </div>
             <div>
               <span className="text-slate-400">Database: </span>
-              <span className="text-white">Local SQLite (10 normalized tables)</span>
+              <span className="text-white">Local SQLite (11 tables, migration v2)</span>
             </div>
           </div>
         </div>

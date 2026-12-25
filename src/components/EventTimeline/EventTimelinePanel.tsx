@@ -23,16 +23,30 @@ function getEventStatusMeta(ev: SafetyEvent): { label: string; badgeClass: strin
       dotClass: 'bg-emerald-400',
     };
   }
-  if (ev.category === 'incident_candidate') {
+  const stage = String(ev.measurements?.lifecycleStage || '');
+  if (ev.measurements?.isDimmedOrOutro) {
     return {
-      label: 'Collision / Incident Candidate',
+      label: 'Observed Cue · Dimmed/Overlay',
+      badgeClass: 'bg-slate-900 border-slate-600/60 text-slate-300',
+      dotClass: 'bg-slate-400',
+    };
+  }
+  if (ev.category === 'incident_candidate') {
+    const label =
+      stage === 'evidence_review'
+        ? 'Evidence Review · Candidate'
+        : stage === 'risk_candidate'
+        ? 'Risk Candidate (Unconfirmed)'
+        : 'Incident Candidate';
+    return {
+      label,
       badgeClass: 'bg-red-950/80 border-red-500/65 text-red-200',
       dotClass: 'bg-red-500',
     };
   }
   if (ev.category === 'near_miss') {
     return {
-      label: 'Near-Miss Candidate',
+      label: stage === 'observed_cue' ? 'Observed Cue' : 'Risk Candidate · Near-Miss',
       badgeClass: 'bg-amber-950/75 border-amber-500/60 text-amber-200',
       dotClass: 'bg-amber-400',
     };

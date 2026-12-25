@@ -190,7 +190,8 @@ export function DashboardPage({
                 ) : (
                   sessions.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.video?.originalName || s.id} ({s.status})
+                      {s.video?.originalName || s.id} ({s.status}
+                      {s.video?.fileAvailable === false ? ' · video unavailable' : ''})
                     </option>
                   ))
                 )}
@@ -224,17 +225,39 @@ export function DashboardPage({
               </span>
             </>
           ) : (
-            <span className="text-[11px] font-mono text-slate-300 whitespace-nowrap">
-              {session?.status === 'processing'
-                ? `Analyzing frame ${session.framesProcessed}/${session.framesTotal} (${session.progress}%)`
-                : session?.status === 'failed'
-                ? 'Last session failed — check Upload page'
-                : session
-                ? `${session.framesProcessed}/${session.framesTotal} frames · ${
-                    session.isCalibrated ? 'Calibrated' : 'Uncalibrated'
-                  }`
-                : 'Real SQLite video analysis'}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-300 whitespace-nowrap">
+              {session && (
+                <span
+                  className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                    session.engineType === 'local_cv'
+                      ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200'
+                      : 'bg-slate-900 border-slate-500/45 text-slate-300'
+                  }`}
+                >
+                  {session.engineType === 'local_cv' ? 'LOCAL CV · BYTETRACK' : 'LEGACY GEMINI'}
+                </span>
+              )}
+              <span>
+                {session?.status === 'processing'
+                  ? `Analyzing frame ${session.framesProcessed}/${session.framesTotal} (${session.progress}%)`
+                  : session?.status === 'failed'
+                  ? 'Last session failed — check Upload page'
+                  : session
+                  ? `${session.framesProcessed}/${session.framesTotal} frames · ${
+                      session.isCalibrated ? 'Calibrated' : 'Uncalibrated'
+                    }${
+                      session.processingCoverage
+                        ? ` · ${session.processingCoverage.coveragePct}% cov (${session.processingCoverage.analysisFps} fps)`
+                        : ''
+                    }`
+                  : 'Local CV SQLite analysis'}
+              </span>
+              {session?.cameraMotion?.isLikelyMoving && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-500/45 text-[10px] text-amber-200">
+                  CAMERA MOTION
+                </span>
+              )}
+            </div>
           )}
         </div>
       </div>

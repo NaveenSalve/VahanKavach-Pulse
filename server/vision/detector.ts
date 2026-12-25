@@ -20,6 +20,10 @@ export interface FrameIncidentCue {
 export interface FrameAnalysisResult {
   detections: RawFrameDetection[];
   incidentCue: FrameIncidentCue | null;
+  isOutroOrOverlayCard?: boolean;
+  sceneBrightness?: 'normal' | 'dimmed' | 'dark';
+  inferenceLatencyMs?: number;
+  retryCount?: number;
 }
 
 const VALID_CLASSES = new Set<ObjectClass>([
@@ -38,20 +42,148 @@ const VALID_CUE_TYPES = new Set<FrameIncidentCue['cueType']>([
   'roadside_rescue',
 ]);
 
-let sharedAi: GoogleGenAI | null = null;
+export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to enable frame object detection.'
+export type GeminiErrorCategory =
+  | 'not_configured'
+  | 'invalid_credentials'
+  | 'quota_rate_limit'
+  | 'network_timeout'
+  | 'model_not_found'
+  | 'invalid_response'
+  | 'unknown';
+
+export class GeminiVisionError extends Error {
+  public readonly category: GeminiErrorCategory;
+  public readonly retryable: boolean;
+  public readonly statusCode: number;
+
+  constructor(
+    category: GeminiErrorCategory,
+    message: string,
+    opts?: { retryable?: boolean; statusCode?: number }
+  ) {
+    super(redactSecrets(message));
+    this.name = 'GeminiVisionError';
+    this.category = category;
+    this.retryable = opts?.retryable ?? (category === 'quota_rate_limit' || category === 'network_timeout');
+    this.statusCode =
+      opts?.statusCode ??
+      (category === 'not_configured'
+        ? 503
+        : category === 'invalid_credentials'
+        ? 401
+        : category === 'quota_rate_limit'
+        ? 429
+        : category === 'network_timeout'
+        ? 504
+        : category === 'model_not_found'
+        ? 404
+        : 502);
+  }
+}
+
+export function redactSecrets(input: string): string {
+  return String(input || '')
+    .replace(/AIza[0-9A-Za-z_-]{12,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|apiKey)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/(x-goog-api-key\s*[:=]\s*)[^\s"',}]+/gi, '$1[REDACTED]');
+}
+
+export function isGeminiConfigured(): boolean {
+  const key = process.env.GEMINI_API_KEY;
+  return typeof key === 'string' && key.trim().length > 0;
+}
+
+export function classifyGeminiError(err: unknown): GeminiVisionError {
+  if (err instanceof GeminiVisionError) return err;
+  const rawName = err instanceof Error ? err.name : '';
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Unknown Gemini error');
+  const safeMsg = redactSecrets(rawMsg).slice(0, 320);
+
+  if (
+    /GEMINI_API_KEY is not configured|missing.*api.?key/i.test(safeMsg)
+  ) {
+    return new GeminiVisionError(
+      'not_configured',
+      'GEMINI_API_KEY is not configured on the server. Add it in server secrets to enable live vision detection.',
+      { retryable: false, statusCode: 503 }
     );
   }
-  if (!sharedAi) {
+  if (
+    /\b(401|403)\b|api[_\s-]?key[_\s-]?(?:not[_\s-]?valid|invalid|expired)|invalid.*credential|unauthenticated|permission[_\s-]?denied/i.test(
+      safeMsg
+    )
+  ) {
+    return new GeminiVisionError(
+      'invalid_credentials',
+      `Gemini API credentials were rejected: ${safeMsg}`,
+      { retryable: false, statusCode: 401 }
+    );
+  }
+  if (/\b429\b|rate[_\s-]?limit|quota|resource_exhausted/i.test(safeMsg)) {
+    return new GeminiVisionError(
+      'quota_rate_limit',
+      `Gemini API quota or rate limit exceeded: ${safeMsg}`,
+      { retryable: true, statusCode: 429 }
+    );
+  }
+  if (
+    rawName === 'AbortError' ||
+    /abort|timed?\s*out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch failed|network/i.test(safeMsg)
+  ) {
+    return new GeminiVisionError(
+      'network_timeout',
+      `Gemini API request timed out or encountered a network error: ${safeMsg}`,
+      { retryable: true, statusCode: 504 }
+    );
+  }
+  if (/\b404\b|model.*not found|unsupported model/i.test(safeMsg)) {
+    return new GeminiVisionError(
+      'model_not_found',
+      `Configured Gemini model (${GEMINI_MODEL}) was not found or is unavailable: ${safeMsg}`,
+      { retryable: false, statusCode: 404 }
+    );
+  }
+  if (/invalid JSON|JSON\.parse|unexpected token|malformed response/i.test(safeMsg)) {
+    return new GeminiVisionError(
+      'invalid_response',
+      `Gemini returned an invalid structured response: ${safeMsg}`,
+      { retryable: false, statusCode: 502 }
+    );
+  }
+  if (/\b(502|503|504)\b|overloaded|unavailable/i.test(safeMsg)) {
+    return new GeminiVisionError(
+      'unknown',
+      `Gemini service temporarily unavailable: ${safeMsg}`,
+      { retryable: true, statusCode: 503 }
+    );
+  }
+  return new GeminiVisionError('unknown', `Gemini vision request failed: ${safeMsg}`, {
+    retryable: false,
+    statusCode: 502,
+  });
+}
+
+let sharedAi: GoogleGenAI | null = null;
+let cachedApiKey: string | null = null;
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new GeminiVisionError(
+      'not_configured',
+      'GEMINI_API_KEY is not configured on the server. Add it in server secrets to enable live vision detection.',
+      { retryable: false, statusCode: 503 }
+    );
+  }
+  if (!sharedAi || cachedApiKey !== apiKey) {
     sharedAi = new GoogleGenAI({
       apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
     });
+    cachedApiKey = apiKey;
   }
   return sharedAi;
 }
@@ -123,11 +255,14 @@ export async function detectObjectsInFrame(
     `   - "roadside_rescue": bystanders urgently helping a fallen rider or lifting a crashed scooter/bike off the road.`,
     `   - "none": normal traffic flow (even if crowded). Do NOT flag normal traffic, parked scooters on the shoulder, or stopped cars at intersections.`,
     `   Set incidentCue.detected = true ONLY if there is clear visual evidence of one of those cues in this frame.`,
+    `3) Frame quality check: set "isOutroOrOverlayCard" = true if this frame is a social-media end card, dimmed replay overlay, logo screen, title card, or heavy text overlay (NOT a clean live traffic frame). Set "sceneBrightness" to "normal", "dimmed", or "dark".`,
   ].join('\n');
 
   let interaction: Awaited<ReturnType<typeof ai.interactions.create>> | null = null;
   let lastErr: unknown = null;
-  const maxAttempts = 4;
+  const maxAttempts = 3;
+  const callStartedAt = Date.now();
+  let retryCount = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();
@@ -135,7 +270,7 @@ export async function detectObjectsInFrame(
     try {
       interaction = await ai.interactions.create(
         {
-          model: 'gemini-3.5-flash-lite',
+          model: GEMINI_MODEL,
           input: [
             {
               type: 'image',
@@ -189,6 +324,8 @@ export async function detectObjectsInFrame(
                   },
                   required: ['detected', 'cueType', 'severity', 'confidence', 'summary'],
                 },
+                isOutroOrOverlayCard: { type: 'boolean' },
+                sceneBrightness: { type: 'string', enum: ['normal', 'dimmed', 'dark'] },
               },
               required: ['detections', 'incidentCue'],
             },
@@ -200,28 +337,35 @@ export async function detectObjectsInFrame(
       lastErr = null;
       break;
     } catch (err: unknown) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isRateLimit = /\b429\b|rate limit|quota|resource_exhausted/i.test(msg);
-      if (isRateLimit && attempt < maxAttempts) {
-        const match = msg.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i);
-        const waitSec = match ? Math.min(60, Math.ceil(Number(match[1])) + 2) : attempt * 15;
+      const classified = classifyGeminiError(err);
+      lastErr = classified;
+      if (classified.retryable && attempt < maxAttempts) {
+        retryCount++;
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const match = rawMsg.match(/retry in\s+(\d+(?:\.\d+)?)\s*s/i);
+        const waitSec =
+          classified.category === 'quota_rate_limit'
+            ? match
+              ? Math.min(45, Math.ceil(Number(match[1])) + 2)
+              : attempt * 12
+            : attempt * 3;
         await new Promise((r) => setTimeout(r, waitSec * 1000));
         continue;
       }
-      throw err;
+      throw classified;
     } finally {
       clearTimeout(timer);
     }
   }
 
+  const inferenceLatencyMs = Date.now() - callStartedAt;
   if (!interaction) {
-    throw lastErr instanceof Error ? lastErr : new Error('Object detection failed.');
+    throw classifyGeminiError(lastErr || new Error('Object detection failed.'));
   }
 
   const text = interaction.output_text?.trim();
   if (!text) {
-    return { detections: [], incidentCue: null };
+    return { detections: [], incidentCue: null, inferenceLatencyMs, retryCount };
   }
 
   let parsed: {
@@ -241,11 +385,17 @@ export async function detectObjectsInFrame(
       confidence?: number;
       summary?: string;
     };
+    isOutroOrOverlayCard?: boolean;
+    sceneBrightness?: string;
   };
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new Error('Object detection returned invalid JSON response.');
+    throw new GeminiVisionError(
+      'invalid_response',
+      'Gemini Vision returned an invalid JSON response that could not be parsed.',
+      { retryable: false, statusCode: 502 }
+    );
   }
 
   const detections: RawFrameDetection[] = [];
@@ -294,5 +444,17 @@ export async function detectObjectsInFrame(
     }
   }
 
-  return { detections, incidentCue };
+  const isOutroOrOverlayCard = Boolean(parsed.isOutroOrOverlayCard);
+  const rawBright = String(parsed.sceneBrightness || 'normal').toLowerCase();
+  const sceneBrightness: 'normal' | 'dimmed' | 'dark' =
+    rawBright === 'dark' || rawBright === 'dimmed' ? rawBright : 'normal';
+
+  return {
+    detections,
+    incidentCue,
+    isOutroOrOverlayCard,
+    sceneBrightness,
+    inferenceLatencyMs,
+    retryCount,
+  };
 }

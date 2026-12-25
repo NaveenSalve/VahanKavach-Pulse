@@ -1,7 +1,13 @@
 import { getDb, mapConfigRow, mapDetectionRow, mapSessionRow } from '../database/db.ts';
-import { validateCalibration } from '../analytics/speed.ts';
+import { computeSpeeds, validateCalibration } from '../analytics/speed.ts';
 import { computeBlindZoneOccupants } from '../analytics/zones.ts';
-import type { ObjectClass, RiskSeverity, SessionMetrics, VehicleSpeedSummary } from '../../src/types/api.ts';
+import type {
+  ObjectClass,
+  RiskSeverity,
+  SessionMetrics,
+  SpeedQualityDiagnostics,
+  VehicleSpeedSummary,
+} from '../../src/types/api.ts';
 
 const CLASSES: ObjectClass[] = ['car', 'motorcycle', 'bus', 'truck', 'bicycle', 'person'];
 
@@ -35,10 +41,22 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
     .prepare('SELECT width, height FROM video_files WHERE id = ?')
     .get(session.videoId) as { width?: number; height?: number } | undefined;
   const speedLimitKmh = config ? config.speedLimitKmh : 60;
-  const calValidation = config
-    ? validateCalibration(config.calibration, Number(videoRow?.width || 960), Number(videoRow?.height || 540))
+  const isMovingCamera = config?.cameraMode === 'in_vehicle';
+  const frameW = Number(videoRow?.width || 960);
+  const frameH = Number(videoRow?.height || 540);
+  const rawCalValidation = config
+    ? validateCalibration(config.calibration, frameW, frameH)
     : { valid: false, mode: 'uncalibrated' as const, reason: 'CALIBRATION REQUIRED — physical speed (km/h) is disabled.' };
+  const calValidation = isMovingCamera
+    ? {
+        valid: false,
+        mode: 'uncalibrated' as const,
+        reason:
+          'MOVING CAMERA — stationary road-plane calibration and physical speed (km/h) are disabled in In-Vehicle mode.',
+      }
+    : rawCalValidation;
   const calibrationMode = calValidation.mode;
+  const effectiveCalibrated = session.isCalibrated && calValidation.valid && !isMovingCamera;
 
   const categoryCounts: SessionMetrics['categoryCounts'] = {
     car: { uniqueTracks: 0, frameDetections: 0 },
@@ -125,7 +143,11 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
   // Speed series grouped by sampled frame timestamp
   const seriesRows = db
     .prepare(
-      `SELECT timestamp_sec, COUNT(*) as active_objects, AVG(speed_kmh) as avg_spd, MAX(speed_kmh) as max_spd, AVG(pixel_speed_px_per_sec) as avg_px
+      `SELECT timestamp_sec,
+              COUNT(CASE WHEN COALESCE(is_interpolated, 0) = 0 THEN 1 END) as active_objects,
+              AVG(CASE WHEN COALESCE(is_interpolated, 0) = 0 AND speed_kmh > 0 THEN speed_kmh END) as avg_spd,
+              MAX(CASE WHEN COALESCE(is_interpolated, 0) = 0 AND speed_kmh > 0 THEN speed_kmh END) as max_spd,
+              AVG(CASE WHEN COALESCE(is_interpolated, 0) = 0 AND pixel_speed_px_per_sec > 0 THEN pixel_speed_px_per_sec END) as avg_px
        FROM detections
        WHERE session_id = ?
        GROUP BY frame_index, timestamp_sec
@@ -142,21 +164,31 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
   const speedSeries = seriesRows.map((row) => ({
     timestampSec: Number(Number(row.timestamp_sec).toFixed(2)),
     label: formatMmSs(Number(row.timestamp_sec)),
-    avgSpeedKmh: session.isCalibrated && row.avg_spd !== null ? Number(Number(row.avg_spd).toFixed(1)) : null,
-    maxSpeedKmh: session.isCalibrated && row.max_spd !== null ? Number(Number(row.max_spd).toFixed(1)) : null,
+    avgSpeedKmh: effectiveCalibrated && row.avg_spd !== null ? Number(Number(row.avg_spd).toFixed(1)) : null,
+    maxSpeedKmh: effectiveCalibrated && row.max_spd !== null ? Number(Number(row.max_spd).toFixed(1)) : null,
     avgPixelSpeed: row.avg_px !== null ? Number(Number(row.avg_px).toFixed(1)) : null,
     speedLimitKmh,
     activeObjects: Number(row.active_objects),
   }));
 
-  // Per-vehicle speed summary from actual tracked detections
+  // Per-vehicle speed summary from actual observed tracked detections
   const allDetRows = db
     .prepare('SELECT * FROM detections WHERE session_id = ? ORDER BY timestamp_sec ASC')
     .all(sessionId) as Array<Record<string, unknown>>;
   const allDets = allDetRows.map(mapDetectionRow);
+  const observedDets = allDets.filter(
+    (d) => !d.isInterpolated && d.positionStatus !== 'motion_propagated' && d.positionStatus !== 'interpolated'
+  );
+  const propagatedDetections = allDets.filter((d) => d.positionStatus === 'motion_propagated').length;
+  const interpolatedDetections = allDets.filter(
+    (d) => d.isInterpolated || d.positionStatus === 'interpolated'
+  ).length;
+  const stationarySamplesGlobal = observedDets.filter(
+    (d) => d.pixelSpeedPxPerSec === 0 || d.speedRejectedReason === 'stationary_below_threshold'
+  ).length;
 
-  const byTrack = new Map<number, typeof allDets>();
-  for (const d of allDets) {
+  const byTrack = new Map<number, typeof observedDets>();
+  for (const d of observedDets) {
     const arr = byTrack.get(d.trackId) || [];
     arr.push(d);
     byTrack.set(d.trackId, arr);
@@ -164,51 +196,61 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
 
   const vehicleSpeedHistory: VehicleSpeedSummary[] = [];
   for (const [trackId, list] of byTrack.entries()) {
-    const validKmh = list.map((x) => x.speedKmh).filter((v): v is number => v !== null);
-    const validPx = list.map((x) => x.pixelSpeedPxPerSec).filter((v): v is number => v !== null);
-    if (!validPx.length && !validKmh.length) continue;
+    const movingKmh = list.map((x) => x.speedKmh).filter((v): v is number => v !== null && v > 0);
+    const movingPx = list.map((x) => x.pixelSpeedPxPerSec).filter((v): v is number => v !== null && v > 0);
+    const stationaryCount = list.filter(
+      (x) => x.pixelSpeedPxPerSec === 0 || x.speedRejectedReason === 'stationary_below_threshold'
+    ).length;
+    if (!movingPx.length && !movingKmh.length && stationaryCount === 0) continue;
 
     const dur = Math.max(0, list[list.length - 1].timestampSec - list[0].timestampSec);
-    const sampleCount = session.isCalibrated ? validKmh.length : validPx.length;
+    const sampleCount = effectiveCalibrated ? movingKmh.length : movingPx.length;
     const measurementConfidence: VehicleSpeedSummary['measurementConfidence'] =
       calibrationMode === 'homography_4pt' && sampleCount >= 3 && dur >= 1.5
         ? 'high'
         : calibrationMode !== 'uncalibrated' && sampleCount >= 2 && dur >= 0.8
         ? 'medium'
-        : sampleCount >= 2
-        ? 'low'
         : 'low';
 
     vehicleSpeedHistory.push({
       trackId,
       objectClass: list[0].objectClass,
-      currentSpeedKmh: session.isCalibrated && validKmh.length ? validKmh[validKmh.length - 1] : null,
+      currentSpeedKmh: effectiveCalibrated && movingKmh.length ? movingKmh[movingKmh.length - 1] : null,
       avgSpeedKmh:
-        session.isCalibrated && validKmh.length
-          ? Number((validKmh.reduce((a, b) => a + b, 0) / validKmh.length).toFixed(1))
+        effectiveCalibrated && movingKmh.length
+          ? Number((movingKmh.reduce((a, b) => a + b, 0) / movingKmh.length).toFixed(1))
           : null,
-      maxSpeedKmh: session.isCalibrated && validKmh.length ? Math.max(...validKmh) : null,
-      avgPixelSpeed: validPx.length
-        ? Number((validPx.reduce((a, b) => a + b, 0) / validPx.length).toFixed(1))
+      maxSpeedKmh: effectiveCalibrated && movingKmh.length ? Math.max(...movingKmh) : null,
+      avgPixelSpeed: movingPx.length
+        ? Number((movingPx.reduce((a, b) => a + b, 0) / movingPx.length).toFixed(1))
         : null,
       sampleCount,
+      stationarySamples: stationaryCount,
       durationSec: Number(dur.toFixed(1)),
       measurementConfidence,
     });
   }
   vehicleSpeedHistory.sort((a, b) =>
-    session.isCalibrated
+    effectiveCalibrated
       ? (b.maxSpeedKmh ?? 0) - (a.maxSpeedKmh ?? 0)
       : (b.avgPixelSpeed ?? 0) - (a.avgPixelSpeed ?? 0)
   );
 
+  // Moving-only global averages (exclude 0 px/s stationary jitter samples)
+  const movingGlobalKmh = observedDets
+    .map((x) => x.speedKmh)
+    .filter((v): v is number => v !== null && v > 0);
+  const movingGlobalPx = observedDets
+    .map((x) => x.pixelSpeedPxPerSec)
+    .filter((v): v is number => v !== null && v > 0);
+
   // Latest frame average speed
   const latestWithSpeed = [...speedSeries].reverse().find((s) =>
-    session.isCalibrated ? s.avgSpeedKmh !== null : s.avgPixelSpeed !== null
+    effectiveCalibrated ? s.avgSpeedKmh !== null : s.avgPixelSpeed !== null
   );
-  const currentSpeedKmh = session.isCalibrated ? (latestWithSpeed?.avgSpeedKmh ?? null) : null;
+  const currentSpeedKmh = effectiveCalibrated ? (latestWithSpeed?.avgSpeedKmh ?? null) : null;
 
-  const measurementConfidence: SessionMetrics['measurementConfidence'] = !session.isCalibrated
+  const measurementConfidence: SessionMetrics['measurementConfidence'] = !effectiveCalibrated
     ? 'unavailable'
     : calibrationMode === 'homography_4pt' && vehicleSpeedHistory.some((v) => v.measurementConfidence === 'high')
     ? 'high'
@@ -216,9 +258,48 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
     ? 'medium'
     : 'low';
 
-  // Rich blind-zone occupants with enter/exit & dwell duration
+  // Use persisted speedQuality if present; otherwise compute read-only diagnostics without mutating legacy rows
+  let speedQuality: SpeedQualityDiagnostics;
+  if (session.speedQuality && typeof session.speedQuality.acceptedSamples === 'number') {
+    speedQuality = session.speedQuality;
+  } else {
+    const recomputed = config
+      ? computeSpeeds(
+          observedDets.map((d) => ({
+            frameIndex: d.frameIndex,
+            timestampSec: d.timestampSec,
+            trackId: d.trackId,
+            objectClass: d.objectClass,
+            confidence: d.confidence,
+            bbox: d.bbox,
+            centerX: d.centerX,
+            centerY: d.centerY,
+            sourceLabel: d.sourceLabel,
+            isInterpolated: false,
+          })),
+          config.calibration,
+          speedLimitKmh,
+          frameW,
+          frameH,
+          { isMovingCamera }
+        )
+      : null;
+    speedQuality = {
+      acceptedSamples: recomputed?.quality.acceptedSamples ?? movingGlobalPx.length,
+      rejectedSamples: recomputed?.quality.rejectedSamples ?? 0,
+      stationarySamples: recomputed?.quality.stationarySamples ?? stationarySamplesGlobal,
+      rejectionCounts: recomputed?.quality.rejectionCounts ?? {},
+      calibrationMode,
+      calibrationValid: effectiveCalibrated,
+      calibrationReason: calValidation.reason,
+      isMovingCamera,
+      confidence: measurementConfidence,
+    };
+  }
+
+  // Rich blind-zone occupants with enter/exit & dwell duration (observed detections only)
   const blindZoneOccupants = config
-    ? computeBlindZoneOccupants(allDets, config.cameraMode, config.cameraView, config.blindZones)
+    ? computeBlindZoneOccupants(observedDets, config.cameraMode, config.cameraView, config.blindZones)
     : [];
 
   const zoneRows = db
@@ -240,17 +321,30 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
   return {
     sessionId,
     status: session.status,
-    isCalibrated: session.isCalibrated,
+    engineType: session.engineType,
+    modelVersion: session.modelVersion,
+    trackerType: session.trackerType,
+    isCalibrated: effectiveCalibrated,
     calibrationMode,
     measurementConfidence,
     speedLimitKmh,
     uniqueTrackedObjects,
     totalFrameDetections: Number(detStatsRow.total || 0),
+    observedDetections: observedDets.length,
+    propagatedDetections,
+    interpolatedDetections,
+    stationarySamples: speedQuality.stationarySamples,
     avgConfidence: detStatsRow.avg_conf !== null ? Number(Number(detStatsRow.avg_conf).toFixed(3)) : null,
     currentSpeedKmh,
-    avgSpeedKmh: session.isCalibrated && detStatsRow.avg_spd !== null ? Number(Number(detStatsRow.avg_spd).toFixed(1)) : null,
-    maxSpeedKmh: session.isCalibrated && detStatsRow.max_spd !== null ? Number(Number(detStatsRow.max_spd).toFixed(1)) : null,
-    avgPixelSpeed: detStatsRow.avg_px !== null ? Number(Number(detStatsRow.avg_px).toFixed(1)) : null,
+    avgSpeedKmh:
+      effectiveCalibrated && movingGlobalKmh.length
+        ? Number((movingGlobalKmh.reduce((a, b) => a + b, 0) / movingGlobalKmh.length).toFixed(1))
+        : null,
+    maxSpeedKmh: effectiveCalibrated && movingGlobalKmh.length ? Math.max(...movingGlobalKmh) : null,
+    avgPixelSpeed: movingGlobalPx.length
+      ? Number((movingGlobalPx.reduce((a, b) => a + b, 0) / movingGlobalPx.length).toFixed(1))
+      : null,
+    speedQuality,
     vehicleSpeedHistory: vehicleSpeedHistory.slice(0, 12),
     overspeedCount,
     crossingCount,
@@ -265,5 +359,7 @@ export function computeSessionMetrics(sessionId: string): SessionMetrics {
     activeBlindZones,
     sampleFrameTimestamps: seriesRows.map((r) => Number(Number(r.timestamp_sec).toFixed(2))),
     calibrationStatusReason: calValidation.reason,
+    processingCoverage: session.processingCoverage || null,
+    cameraMotion: session.cameraMotion || null,
   };
 }

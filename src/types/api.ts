@@ -77,6 +77,9 @@ export interface CameraConfig {
   crossingLine: CrossingLineConfig;
   blindZones: BlindZonePolygon[];
   sampleFrames: number;
+  analysisFps?: number;
+  maxDetectorIntervalSec?: number;
+  trackerType?: 'bytetrack' | 'iou_centroid';
   createdAt: string;
 }
 
@@ -93,6 +96,7 @@ export interface VideoFileRecord {
   codec: string;
   streamUrl: string;
   thumbnailUrl: string | null;
+  fileAvailable?: boolean;
   createdAt: string;
 }
 
@@ -102,6 +106,8 @@ export interface BoundingBox {
   ymax: number; // 0..1
   xmax: number; // 0..1
 }
+
+export type PositionStatus = 'observed' | 'motion_propagated' | 'interpolated';
 
 export interface DetectionRecord {
   id: number;
@@ -118,6 +124,12 @@ export interface DetectionRecord {
   pixelSpeedPxPerSec: number | null;
   sourceLabel?: string;
   isInterpolated?: boolean;
+  positionStatus?: PositionStatus;
+  associationConfidence?: number | null;
+  detectorLatencyMs?: number | null;
+  modelVersion?: string | null;
+  cameraMotionConfidence?: number | null;
+  speedRejectedReason?: string | null;
 }
 
 export interface TrackSummary {
@@ -129,7 +141,16 @@ export interface TrackSummary {
   avgConfidence: number;
   maxSpeedKmh: number | null;
   avgPixelSpeed: number | null;
-  points: Array<{ x: number; y: number; t: number }>;
+  points: Array<{ x: number; y: number; t: number; positionStatus?: PositionStatus }>;
+  acceptedSpeedSamples?: number;
+  rejectedSpeedSamples?: number;
+  stationarySamples?: number;
+  speedRejectionCounts?: Record<string, number>;
+  lastSpeedRejectionReason?: string | null;
+  continuityScore?: number | null;
+  uncertainAssociations?: number;
+  avgAssociationConfidence?: number | null;
+  propagatedCount?: number;
 }
 
 export interface VehicleSpeedSummary {
@@ -140,6 +161,7 @@ export interface VehicleSpeedSummary {
   maxSpeedKmh: number | null;
   avgPixelSpeed: number | null;
   sampleCount: number;
+  stationarySamples?: number;
   durationSec: number;
   measurementConfidence: 'high' | 'medium' | 'low';
   rejectedSamples?: number;
@@ -207,6 +229,74 @@ export interface SOSSimulationRecord {
   updatedAt: string;
 }
 
+export interface SpeedQualityDiagnostics {
+  acceptedSamples: number;
+  rejectedSamples: number;
+  stationarySamples: number;
+  observedSamples?: number;
+  interpolatedSamples?: number;
+  rejectionCounts: Record<string, number>;
+  calibrationMode?: 'homography_4pt' | 'linear_2pt' | 'uncalibrated';
+  calibrationValid?: boolean;
+  calibrationReason?: string;
+  isMovingCamera?: boolean;
+  confidence?: 'high' | 'medium' | 'low' | 'unavailable';
+}
+
+export interface ProcessingCoverageDiagnostics {
+  sourceFps: number;
+  analysisFps: number;
+  effectiveFps: number;
+  decodedFrames: number;
+  detectorFrames: number;
+  propagatedFrames: number;
+  droppedFrames: number;
+  missedFrames: number;
+  maxDetectorIntervalSec: number;
+  observedMaxGapSec: number;
+  observedMedianGapSec: number;
+  coveragePct: number;
+  timestampDiscontinuities: number;
+  totalDecodeMs: number;
+  totalFlowMs: number;
+  totalDetectorMs: number;
+  avgDetectorLatencyMs: number | null;
+  detectorFps: number | null;
+  endToEndFps: number | null;
+  backpressureApplied: boolean;
+  gapWarning: string | null;
+}
+
+export interface CameraMotionDiagnostics {
+  method: string;
+  avgGlobalShiftNorm: number;
+  maxGlobalShiftNorm: number;
+  avgInlierRatio: number;
+  avgConfidence: number;
+  unstableFrames: number;
+  totalPairs: number;
+  isLikelyMoving: boolean;
+  stabilizationNote: string;
+}
+
+export interface LocalCvWorkerStatus {
+  available: boolean;
+  status: 'ready' | 'unavailable' | 'loading' | 'error';
+  workerUrl: string;
+  model: string;
+  modelLicense: string;
+  tracker: string;
+  trackerLicense: string;
+  device: string;
+  cudaAvailable: boolean;
+  precision: string;
+  gpuName: string | null;
+  gpuMemoryMb: number | null;
+  classes: ObjectClass[];
+  error: string | null;
+  checkedAt: string;
+}
+
 export interface AnalysisSession {
   id: string;
   videoId: string;
@@ -220,7 +310,13 @@ export interface AnalysisSession {
   isCalibrated: boolean;
   errorMessage: string | null;
   engineLabel: string;
+  engineType?: 'local_cv' | 'legacy_gemini';
+  modelVersion?: string | null;
+  trackerType?: 'bytetrack' | 'iou_centroid';
   limitations: string[];
+  speedQuality?: SpeedQualityDiagnostics | null;
+  processingCoverage?: ProcessingCoverageDiagnostics | null;
+  cameraMotion?: CameraMotionDiagnostics | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -231,17 +327,24 @@ export interface AnalysisSession {
 export interface SessionMetrics {
   sessionId: string;
   status: SessionStatus;
+  engineType?: 'local_cv' | 'legacy_gemini';
+  modelVersion?: string | null;
+  trackerType?: 'bytetrack' | 'iou_centroid';
   isCalibrated: boolean;
   calibrationMode?: 'homography_4pt' | 'linear_2pt' | 'uncalibrated';
   measurementConfidence?: 'high' | 'medium' | 'low' | 'unavailable';
   speedLimitKmh: number;
   uniqueTrackedObjects: number;
   totalFrameDetections: number;
+  observedDetections?: number;
+  propagatedDetections?: number;
+  interpolatedDetections?: number;
   avgConfidence: number | null; // 0..1
   currentSpeedKmh?: number | null;
   avgSpeedKmh: number | null;
   maxSpeedKmh: number | null;
   avgPixelSpeed: number | null;
+  stationarySamples?: number;
   vehicleSpeedHistory?: VehicleSpeedSummary[];
   overspeedCount: number;
   crossingCount: number;
@@ -264,11 +367,9 @@ export interface SessionMetrics {
   activeBlindZones: Array<'left' | 'right' | 'rear'>;
   sampleFrameTimestamps: number[];
   calibrationStatusReason?: string;
-  speedQuality?: {
-    acceptedSamples: number;
-    rejectedSamples: number;
-    rejectionCounts: Record<string, number>;
-  };
+  speedQuality?: SpeedQualityDiagnostics;
+  processingCoverage?: ProcessingCoverageDiagnostics | null;
+  cameraMotion?: CameraMotionDiagnostics | null;
 }
 
 export interface HeatmapFlowVector {
@@ -286,6 +387,8 @@ export interface HeatmapData {
   gridHeight: number;
   maxValue: number;
   pointCount: number;
+  observedPointCount?: number;
+  interpolatedPointCount?: number;
   trackCount?: number;
   referenceWidth?: number;
   referenceHeight?: number;

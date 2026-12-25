@@ -25,6 +25,52 @@ export function isBlindZoneSupported(cameraMode: CameraMode, cameraView: CameraV
 }
 
 /**
+ * Validates that a blind-zone polygon has at least 3 finite vertices within [0, 1]
+ * and non-degenerate area (rejects collinear or tiny accidental polygons).
+ */
+export function isValidBlindZonePolygon(
+  points: unknown
+): { valid: boolean; reason?: string; area?: number } {
+  if (!Array.isArray(points) || points.length < 3) {
+    return { valid: false, reason: 'Blind-zone polygon must contain at least 3 vertices.' };
+  }
+  if (points.length > 12) {
+    return { valid: false, reason: 'Blind-zone polygon cannot exceed 12 vertices.' };
+  }
+  const pts: NormalizedPoint[] = [];
+  for (const raw of points) {
+    if (!raw || typeof raw !== 'object') {
+      return { valid: false, reason: 'Blind-zone vertex must be an {x, y} object.' };
+    }
+    const x = Number((raw as { x?: unknown }).x);
+    const y = Number((raw as { y?: unknown }).y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return { valid: false, reason: 'Blind-zone coordinates must be finite numbers.' };
+    }
+    if (x < 0 || x > 1 || y < 0 || y > 1) {
+      return { valid: false, reason: 'Blind-zone coordinates must be normalized within [0, 1].' };
+    }
+    pts.push({ x, y });
+  }
+  // Shoelace area
+  let area2 = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  const area = Math.abs(area2) / 2;
+  if (area < 0.002) {
+    return {
+      valid: false,
+      area: Number(area.toFixed(5)),
+      reason: 'Blind-zone polygon area is degenerate or too small (must cover >= 0.2% of frame).',
+    };
+  }
+  return { valid: true, area: Number(area.toFixed(5)) };
+}
+
+/**
  * Standard ray-casting point-in-polygon check on normalized coordinates.
  */
 function pointInPolygon(pt: NormalizedPoint, polygon: NormalizedPoint[]): boolean {
@@ -54,6 +100,9 @@ export function computeBlindZoneOccupants(
 ): BlindZoneOccupant[] {
   if (!isBlindZoneSupported(cameraMode, cameraView) || !blindZones.length) return [];
 
+  const validZones = blindZones.filter((z) => isValidBlindZonePolygon(z.points).valid);
+  if (!validZones.length) return [];
+
   const maxTimestamp = detections.reduce((m, d) => Math.max(m, d.timestampSec), 0);
   const grouped = new Map<string, BlindZoneOccupant>();
 
@@ -64,8 +113,7 @@ export function computeBlindZoneOccupants(
     };
     const centerPt: NormalizedPoint = { x: det.centerX, y: det.centerY };
 
-    for (const zone of blindZones) {
-      if (zone.points.length < 3) continue;
+    for (const zone of validZones) {
       if (pointInPolygon(groundPt, zone.points) || pointInPolygon(centerPt, zone.points)) {
         const key = `${zone.id}:${det.trackId}`;
         const existing = grouped.get(key);

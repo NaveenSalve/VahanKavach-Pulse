@@ -28,12 +28,14 @@ export type SpeedRejectionReason =
   | 'physical_speed_outlier'
   | 'implausible_acceleration'
   | 'invalid_calibration'
+  | 'moving_camera_unsupported'
   | 'uncalibrated';
 
 export interface TrackSpeedDiagnostics {
   trackId: number;
   acceptedSamples: number;
   rejectedSamples: number;
+  stationarySamples: number;
   rejectionCounts: Partial<Record<SpeedRejectionReason, number>>;
   lastRejectionReason: SpeedRejectionReason | null;
   durationSec: number;
@@ -403,7 +405,8 @@ export function computeSpeeds(
   calibration: CalibrationConfig,
   speedLimitKmh: number,
   frameWidth: number,
-  frameHeight: number
+  frameHeight: number,
+  options?: { isMovingCamera?: boolean }
 ): {
   detectionsWithSpeed: DetectionWithSpeed[];
   speedEvents: SpeedEventCandidate[];
@@ -414,11 +417,21 @@ export function computeSpeeds(
   quality: {
     acceptedSamples: number;
     rejectedSamples: number;
+    stationarySamples: number;
     rejectionCounts: Record<string, number>;
     perTrack: TrackSpeedDiagnostics[];
   };
 } {
-  const calValidation = validateCalibration(calibration, frameWidth, frameHeight);
+  const isMovingCamera = Boolean(options?.isMovingCamera);
+  const rawCalValidation = validateCalibration(calibration, frameWidth, frameHeight);
+  const calValidation: CalibrationValidationResult = isMovingCamera
+    ? {
+        valid: false,
+        mode: 'uncalibrated',
+        reason:
+          'MOVING CAMERA — stationary road-plane homography and physical km/h speed estimation are disabled for in-vehicle footage.',
+      }
+    : rawCalValidation;
   const calMode = calValidation.mode;
   const validCal = calValidation.valid;
 
@@ -453,6 +466,7 @@ export function computeSpeeds(
   const perTrack: TrackSpeedDiagnostics[] = [];
   let acceptedSamples = 0;
   let rejectedSamples = 0;
+  let stationarySamples = 0;
 
   const MIN_DT_SEC = 0.2;
   const MAX_FRAME_GAP = 2;
@@ -469,6 +483,7 @@ export function computeSpeeds(
     let prevAcceptedKmh: number | null = null;
     let trackAccepted = 0;
     let trackRejected = 0;
+    let trackStationary = 0;
     let lastReason: SpeedRejectionReason | null = null;
     const trackRejections: Partial<Record<SpeedRejectionReason, number>> = {};
 
@@ -526,8 +541,16 @@ export function computeSpeeds(
         continue;
       }
 
-      // Skip computing raw speed from interpolated points
-      if ((prev as { isInterpolated?: boolean }).isInterpolated || (curr as { isInterpolated?: boolean }).isInterpolated) {
+      // Skip computing raw speed from interpolated or motion-propagated estimates
+      if (
+        prev.isInterpolated ||
+        curr.isInterpolated ||
+        prev.positionStatus === 'motion_propagated' ||
+        curr.positionStatus === 'motion_propagated' ||
+        prev.positionStatus === 'interpolated' ||
+        curr.positionStatus === 'interpolated'
+      ) {
+        speedLookup.set(key, { speedKmh: null, pixelSpeed: null, rejectedReason: null });
         continue;
       }
 
@@ -536,8 +559,14 @@ export function computeSpeeds(
       const pxDisp = Math.hypot(currPt.x - prevPt.x, currPt.y - prevPt.y);
 
       if (pxDisp < MIN_DISPLACEMENT_PX) {
-        // Record 0 px/s cleanly for stationary objects without fabricating motion spikes
-        speedLookup.set(key, { speedKmh: validCal ? 0 : null, pixelSpeed: 0, rejectedReason: 'stationary_below_threshold' });
+        // Record 0 px/s cleanly for stationary objects without polluting moving-track averages
+        trackStationary++;
+        stationarySamples++;
+        speedLookup.set(key, {
+          speedKmh: validCal ? 0 : null,
+          pixelSpeed: 0,
+          rejectedReason: 'stationary_below_threshold',
+        });
         incrementReason(globalRejections, trackRejections, 'stationary_below_threshold');
         continue;
       }
@@ -635,6 +664,7 @@ export function computeSpeeds(
       trackId,
       acceptedSamples: trackAccepted,
       rejectedSamples: trackRejected,
+      stationarySamples: trackStationary,
       rejectionCounts: trackRejections,
       lastRejectionReason: lastReason,
       durationSec: Number(Math.max(0, lastTs - firstTs).toFixed(2)),
@@ -642,6 +672,18 @@ export function computeSpeeds(
   }
 
   const detectionsWithSpeed: DetectionWithSpeed[] = detections.map((d) => {
+    if (
+      d.isInterpolated ||
+      d.positionStatus === 'motion_propagated' ||
+      d.positionStatus === 'interpolated'
+    ) {
+      return {
+        ...d,
+        speedKmh: null,
+        pixelSpeedPxPerSec: null,
+        speedRejectedReason: null,
+      };
+    }
     const found = speedLookup.get(`${d.frameIndex}:${d.trackId}`);
     return {
       ...d,
@@ -661,6 +703,7 @@ export function computeSpeeds(
     quality: {
       acceptedSamples,
       rejectedSamples,
+      stationarySamples,
       rejectionCounts: globalRejections,
       perTrack,
     },

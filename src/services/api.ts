@@ -34,7 +34,19 @@ async function handleJson<T>(res: Response): Promise<T> {
 export interface HealthInfo {
   ok: boolean;
   engine: string;
+  engineType?: 'local_cv' | 'legacy_gemini';
+  geminiRequired?: boolean;
+  localCvReady?: boolean;
+  localCvStatus?: string;
+  localCvWorkerUrl?: string;
+  localCvModel?: string;
+  localCvDevice?: string;
+  localCvPrecision?: string;
+  localCvError?: string | null;
+  trackerEngine?: string;
+  denseDecoderAvailable?: boolean;
   geminiConfigured: boolean;
+  geminiStatus?: string;
   maxUploadMb: number;
   allowedFormats: string[];
 }

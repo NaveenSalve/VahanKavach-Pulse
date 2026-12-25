@@ -14,6 +14,14 @@ import {
   resolveSafeNestedPath,
 } from '../config.ts';
 import { validateCalibration } from '../analytics/speed.ts';
+import { isValidBlindZonePolygon } from '../analytics/zones.ts';
+import { GEMINI_MODEL, isGeminiConfigured } from '../vision/detector.ts';
+import {
+  checkLocalWorkerHealth,
+  DEFAULT_RTDETR_MODEL,
+  SUPPORTED_CV_CLASSES,
+} from '../vision/localDetectorClient.ts';
+import { compareTrackersOnFrames } from '../vision/trackerComparison.ts';
 import {
   getDb,
   mapConfigRow,
@@ -34,6 +42,7 @@ import {
   generatePdfReport,
 } from '../services/reportGenerator.ts';
 import {
+  cancelActiveSosForIncident,
   cancelSosSimulation,
   getLatestSosForIncident,
   listSosLog,
@@ -84,14 +93,105 @@ const upload = multer({
   },
 });
 
-// 1. Health & capabilities
-apiRouter.get('/health', (_req: Request, res: Response) => {
+// 1. Health & capabilities (Gemini-free local CV engine is primary)
+apiRouter.get('/health', async (_req: Request, res: Response) => {
+  const localCv = await checkLocalWorkerHealth(900);
+  const legacyGeminiConfigured = isGeminiConfigured();
   res.json({
     ok: true,
-    engine: 'FFmpeg + Gemini Vision (gemini-3.5-flash-lite) + IoU Tracker',
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    engine: `FFmpeg Dense Decode + Local RT-DETR (${localCv.model}) + ByteTrack (MIT)`,
+    engineType: 'local_cv',
+    geminiRequired: false,
+    localCvReady: localCv.available,
+    localCvStatus: localCv.status,
+    localCvWorkerUrl: localCv.workerUrl,
+    localCvModel: localCv.model,
+    localCvDevice: localCv.device,
+    localCvPrecision: localCv.precision,
+    localCvError: localCv.error,
+    trackerEngine: 'ByteTrack (MIT) + IoU Baseline',
+    denseDecoderAvailable: true,
+    // Legacy compatibility fields (NOT required for core processing)
+    model: GEMINI_MODEL,
+    geminiConfigured: legacyGeminiConfigured,
+    geminiStatus: legacyGeminiConfigured ? 'configured' : 'unavailable',
     maxUploadMb: MAX_UPLOAD_MB,
     allowedFormats: ['MP4', 'AVI', 'MOV', 'M4V', 'WEBM', 'MKV'],
+  });
+});
+
+// 1a. Detailed local CV engine status & license summary
+apiRouter.get('/cv/status', async (_req: Request, res: Response) => {
+  const status = await checkLocalWorkerHealth(1500);
+  res.json({
+    ...status,
+    geminiRequired: false,
+    denseDecoder: 'FFmpeg continuous rawvideo (grayscale flow + timestamp tracking)',
+    supportedClasses: SUPPORTED_CV_CLASSES,
+    licenses: {
+      detector: 'RT-DETR (Apache-2.0) — https://github.com/lyuwenyu/RT-DETR',
+      tracker: 'ByteTrack (MIT) — https://github.com/FoundationVision/ByteTrack',
+      opticalFlow: 'OpenCV / SAD block matching (Apache-2.0) — https://github.com/opencv/opencv',
+    },
+  });
+});
+
+// 1c. Compare legacy IoU+Centroid vs ByteTrack on identical persisted detections of any session
+apiRouter.post('/analysis/compare-trackers/:sessionId', (req: Request, res: Response) => {
+  const db = getDb();
+  const sessionId = String(req.params.sessionId);
+  const exists = db.prepare('SELECT id FROM analysis_sessions WHERE id = ?').get(sessionId);
+  if (!exists) {
+    res.status(404).json({ error: 'Analysis session not found.' });
+    return;
+  }
+  const rows = db
+    .prepare(
+      `SELECT frame_index, timestamp_sec, object_class, confidence, ymin, xmin, ymax, xmax, source_label
+       FROM detections
+       WHERE session_id = ? AND COALESCE(is_interpolated, 0) = 0 AND COALESCE(position_status, 'observed') = 'observed'
+       ORDER BY timestamp_sec ASC, frame_index ASC`
+    )
+    .all(sessionId) as Array<Record<string, unknown>>;
+
+  const frameMap = new Map<
+    string,
+    {
+      frameIndex: number;
+      timestampSec: number;
+      detections: Array<{
+        objectClass: ObjectClass;
+        confidence: number;
+        bbox: { ymin: number; xmin: number; ymax: number; xmax: number };
+        sourceLabel?: string;
+      }>;
+    }
+  >();
+
+  for (const r of rows) {
+    const key = `${r.frame_index}:${r.timestamp_sec}`;
+    const entry = frameMap.get(key) || {
+      frameIndex: Number(r.frame_index),
+      timestampSec: Number(r.timestamp_sec),
+      detections: [],
+    };
+    entry.detections.push({
+      objectClass: String(r.object_class) as ObjectClass,
+      confidence: Number(r.confidence),
+      bbox: {
+        ymin: Number(r.ymin),
+        xmin: Number(r.xmin),
+        ymax: Number(r.ymax),
+        xmax: Number(r.xmax),
+      },
+      sourceLabel: r.source_label ? String(r.source_label) : undefined,
+    });
+    frameMap.set(key, entry);
+  }
+
+  res.json({
+    sessionId,
+    ...compareTrackersOnFrames(Array.from(frameMap.values())),
   });
 });
 
@@ -320,6 +420,8 @@ apiRouter.post('/analysis/start', (req: Request, res: Response) => {
     cameraView?: CameraView;
     speedLimitKmh?: number;
     sampleFrames?: number;
+    analysisFps?: number;
+    maxDetectorIntervalSec?: number;
     calibration?: Partial<CalibrationConfig>;
     crossingLine?: Partial<CrossingLineConfig>;
     blindZones?: BlindZonePolygon[];
@@ -391,6 +493,13 @@ apiRouter.post('/analysis/start', (req: Request, res: Response) => {
   };
 
   if (calibration.enabled) {
+    if (cameraMode === 'in_vehicle') {
+      res.status(400).json({
+        error:
+          'Stationary road-plane calibration cannot be used in In-Vehicle (moving camera) mode because camera ego-motion invalidates fixed-plane km/h speed estimation.',
+      });
+      return;
+    }
     const check = validateCalibration(
       calibration,
       Number(videoRow.width || 960),
@@ -409,13 +518,24 @@ apiRouter.post('/analysis/start', (req: Request, res: Response) => {
     pointB: clampPt(body.crossingLine?.pointB, { x: 0.9, y: 0.72 }),
   };
 
-  const blindZones: BlindZonePolygon[] = Array.isArray(body.blindZones)
-    ? body.blindZones.slice(0, 4).map((z, idx) => ({
+  const blindZones: BlindZonePolygon[] = [];
+  if (Array.isArray(body.blindZones)) {
+    for (let idx = 0; idx < Math.min(4, body.blindZones.length); idx++) {
+      const z = body.blindZones[idx];
+      const check = isValidBlindZonePolygon(z?.points);
+      if (!check.valid) {
+        res.status(400).json({
+          error: `Invalid blind zone #${idx + 1}: ${check.reason || 'Malformed polygon.'}`,
+        });
+        return;
+      }
+      blindZones.push({
         id: String(z.id || `zone_${idx}`).slice(0, 32),
         label: z.label === 'right' || z.label === 'rear' ? z.label : 'left',
-        points: Array.isArray(z.points) ? z.points.slice(0, 12).map((p) => clampPt(p)) : [],
-      }))
-    : [];
+        points: z.points.slice(0, 12).map((p) => ({ x: Number(p.x), y: Number(p.y) })),
+      });
+    }
+  }
 
   const configId = `cfg_${crypto.randomBytes(6).toString('hex')}`;
   const sessionId = `VKP-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto
@@ -441,15 +561,31 @@ apiRouter.post('/analysis/start', (req: Request, res: Response) => {
     nowIso
   );
 
+  const analysisFps = Math.max(1, Math.min(15, Number(body.analysisFps || 4)));
+  const maxDetectorIntervalSec = Math.max(
+    0.25,
+    Math.min(2.0, Number(body.maxDetectorIntervalSec || 0.75))
+  );
+
   db.prepare(
     `INSERT INTO analysis_sessions
-     (id, video_id, config_id, status, progress, current_stage, current_timestamp_sec, frames_processed, frames_total, is_calibrated, error_message, engine_label, limitations_json, reference_frame_path, created_at, updated_at, completed_at)
-     VALUES (?, ?, ?, 'queued', 0, 'Queued for background processing', 0, 0, ?, ?, NULL, 'FFmpeg + Gemini Vision (gemini-3.5-flash-lite) + IoU Tracker', '[]', NULL, ?, ?, NULL)`
-  ).run(sessionId, videoId, configId, sampleFrames, calibration.enabled ? 1 : 0, nowIso, nowIso);
+     (id, video_id, config_id, status, progress, current_stage, current_timestamp_sec, frames_processed, frames_total, is_calibrated, error_message, engine_label, engine_type, model_version, tracker_type, limitations_json, reference_frame_path, created_at, updated_at, completed_at)
+     VALUES (?, ?, ?, 'queued', 0, 'Queued for local CV processing', 0, 0, ?, ?, NULL, ?, 'local_cv', ?, 'bytetrack', '[]', NULL, ?, ?, NULL)`
+  ).run(
+    sessionId,
+    videoId,
+    configId,
+    sampleFrames,
+    calibration.enabled ? 1 : 0,
+    `FFmpeg Dense Decode + Local RT-DETR (${DEFAULT_RTDETR_MODEL}) + ByteTrack`,
+    DEFAULT_RTDETR_MODEL,
+    nowIso,
+    nowIso
+  );
 
-  // Fire background processing without blocking HTTP response
+  // Fire background local CV processing without blocking HTTP response
   setImmediate(() => {
-    void runAnalysisPipeline(sessionId);
+    void runAnalysisPipeline(sessionId, { analysisFps, maxDetectorIntervalSec });
   });
 
   const sessionRow = db
@@ -528,17 +664,38 @@ apiRouter.get('/analysis/:sessionId/tracks', (req: Request, res: Response) => {
     .prepare('SELECT * FROM tracks WHERE session_id = ? ORDER BY track_id ASC')
     .all(String(req.params.sessionId)) as Array<Record<string, unknown>>;
 
-  const tracks: TrackSummary[] = rows.map((r) => ({
-    trackId: Number(r.track_id),
-    objectClass: String(r.object_class) as ObjectClass,
-    firstTimestampSec: Number(r.first_timestamp_sec),
-    lastTimestampSec: Number(r.last_timestamp_sec),
-    frameCount: Number(r.frame_count),
-    avgConfidence: Number(r.avg_confidence),
-    maxSpeedKmh: r.max_speed_kmh === null || r.max_speed_kmh === undefined ? null : Number(r.max_speed_kmh),
-    avgPixelSpeed: r.avg_pixel_speed === null || r.avg_pixel_speed === undefined ? null : Number(r.avg_pixel_speed),
-    points: JSON.parse(String(r.points_json || '[]')),
-  }));
+  const tracks: TrackSummary[] = rows.map((r) => {
+    let rejectionCounts: Record<string, number> = {};
+    try {
+      rejectionCounts = JSON.parse(String(r.speed_rejection_counts_json || '{}'));
+    } catch {
+      rejectionCounts = {};
+    }
+    return {
+      trackId: Number(r.track_id),
+      objectClass: String(r.object_class) as ObjectClass,
+      firstTimestampSec: Number(r.first_timestamp_sec),
+      lastTimestampSec: Number(r.last_timestamp_sec),
+      frameCount: Number(r.frame_count),
+      avgConfidence: Number(r.avg_confidence),
+      maxSpeedKmh: r.max_speed_kmh === null || r.max_speed_kmh === undefined ? null : Number(r.max_speed_kmh),
+      avgPixelSpeed: r.avg_pixel_speed === null || r.avg_pixel_speed === undefined ? null : Number(r.avg_pixel_speed),
+      points: JSON.parse(String(r.points_json || '[]')),
+      acceptedSpeedSamples: Number(r.accepted_speed_samples || 0),
+      rejectedSpeedSamples: Number(r.rejected_speed_samples || 0),
+      stationarySamples: Number(r.stationary_samples || 0),
+      speedRejectionCounts: rejectionCounts,
+      lastSpeedRejectionReason: r.last_speed_rejection_reason ? String(r.last_speed_rejection_reason) : null,
+      continuityScore:
+        r.continuity_score === null || r.continuity_score === undefined ? null : Number(r.continuity_score),
+      uncertainAssociations: Number(r.uncertain_associations || 0),
+      avgAssociationConfidence:
+        r.avg_association_confidence === null || r.avg_association_confidence === undefined
+          ? null
+          : Number(r.avg_association_confidence),
+      propagatedCount: Number(r.propagated_count || 0),
+    };
+  });
 
   res.json(tracks);
 });
@@ -578,13 +735,16 @@ apiRouter.get('/analysis/:sessionId/heatmap', (req: Request, res: Response) => {
   }
 
   const detRows = db
-    .prepare('SELECT center_x, center_y, object_class, track_id, timestamp_sec FROM detections WHERE session_id = ? ORDER BY timestamp_sec ASC')
+    .prepare(
+      'SELECT center_x, center_y, object_class, track_id, timestamp_sec, is_interpolated FROM detections WHERE session_id = ? ORDER BY timestamp_sec ASC'
+    )
     .all(sessionId) as Array<{
     center_x: number;
     center_y: number;
     object_class: string;
     track_id: number;
     timestamp_sec: number;
+    is_interpolated?: number;
   }>;
 
   const pts = detRows.map((d) => ({
@@ -593,17 +753,29 @@ apiRouter.get('/analysis/:sessionId/heatmap', (req: Request, res: Response) => {
     objectClass: String(d.object_class),
     trackId: Number(d.track_id),
     timestampSec: Number(d.timestamp_sec),
+    isInterpolated: Boolean(d.is_interpolated),
   }));
 
   const refUrl = sessionRow.reference_frame_path
     ? `/api/media/frames/${sessionRow.reference_frame_path}`
     : null;
+  const refWidth = Number(sessionRow.ref_width || 0) || undefined;
+  const refHeight = Number(sessionRow.ref_height || 0) || undefined;
 
-  const payload = buildTrajectoryHeatmap(sessionId, pts, category, refUrl);
+  const payload = buildTrajectoryHeatmap(
+    sessionId,
+    pts,
+    category,
+    refUrl,
+    64,
+    36,
+    refWidth,
+    refHeight
+  );
   res.json({
     ...payload,
-    referenceWidth: Number(sessionRow.ref_width || 0) || undefined,
-    referenceHeight: Number(sessionRow.ref_height || 0) || undefined,
+    referenceWidth: refWidth,
+    referenceHeight: refHeight,
   });
 });
 
@@ -639,10 +811,15 @@ apiRouter.post('/events/:eventId/review', (req: Request, res: Response) => {
     .prepare('SELECT id FROM incidents WHERE event_id = ?')
     .get(eventId) as { id?: string } | undefined;
 
+  let sosCancelled = false;
   if (existingInc?.id) {
     db.prepare(
       'UPDATE incidents SET review_status = ?, review_note = ?, updated_at = ? WHERE id = ?'
     ).run(status, note, nowIso, existingInc.id);
+    if (status !== 'confirmed') {
+      const cancelled = cancelActiveSosForIncident(existingInc.id, 'operator_revoked_confirmation');
+      sosCancelled = Boolean(cancelled);
+    }
   } else if (status === 'confirmed') {
     const newIncId = `inc_${crypto.randomBytes(6).toString('hex')}`;
     db.prepare(
@@ -668,7 +845,7 @@ apiRouter.post('/events/:eventId/review', (req: Request, res: Response) => {
   const updated = db
     .prepare('SELECT * FROM risk_events WHERE id = ?')
     .get(eventId) as Record<string, unknown>;
-  res.json(mapEventRow(updated));
+  res.json({ ...mapEventRow(updated), sosCancelled });
 });
 
 // 17. List incidents (optional ?sessionId=)
@@ -708,8 +885,9 @@ apiRouter.post('/incidents/:incidentId/sos/cancel', (req: Request, res: Response
     const sos = cancelSosSimulation(String(req.params.incidentId));
     res.json(sos);
   } catch (err: unknown) {
+    const status = err instanceof SosStateError ? err.statusCode : 500;
     const msg = err instanceof Error ? err.message : 'Unable to cancel SOS simulation.';
-    res.status(404).json({ error: msg });
+    res.status(status).json({ error: msg });
   }
 });
 

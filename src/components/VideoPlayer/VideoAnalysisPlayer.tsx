@@ -66,8 +66,19 @@ export function VideoAnalysisPlayer({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [showOverlay, setShowOverlay] = useState(true);
 
+  const [videoError, setVideoError] = useState(false);
+
   const videoUrl = session?.video?.streamUrl || null;
   const posterUrl = session?.video?.thumbnailUrl || undefined;
+  const fileMissing = Boolean(session?.video && session.video.fileAvailable === false);
+  const canPlayVideo = Boolean(videoUrl && !fileMissing && !videoError);
+
+  useEffect(() => {
+    setVideoError(false);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(session?.video?.durationSec || 0);
+  }, [videoUrl, session?.video?.durationSec]);
 
   // Group detections by sampled timestamp so overlay finds nearest analyzed frame immediately
   const frameBuckets = useMemo(() => {
@@ -101,7 +112,7 @@ export function VideoAnalysisPlayer({
   useEffect(() => {
     const canvas = canvasRef.current;
     const video = videoRef.current;
-    if (!canvas || !video) return;
+    if (!canvas) return;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -113,8 +124,8 @@ export function VideoAnalysisPlayer({
     if (!showOverlay || !session || cw <= 0 || ch <= 0) return;
 
     // Match the exact rendered rect of <video className="object-contain" />
-    const natW = video.videoWidth || videoNaturalSize.width || session.video?.width || 16;
-    const natH = video.videoHeight || videoNaturalSize.height || session.video?.height || 9;
+    const natW = video?.videoWidth || videoNaturalSize.width || session.video?.width || 16;
+    const natH = video?.videoHeight || videoNaturalSize.height || session.video?.height || 9;
     const videoAspect = natW / Math.max(1, natH);
     const boxAspect = cw / Math.max(1, ch);
     let width = cw;
@@ -241,43 +252,53 @@ export function VideoAnalysisPlayer({
 
     for (const det of activeDets) {
       const color = CLASS_COLORS[det.objectClass] || '#38bdf8';
+      const posStatus = det.positionStatus || (det.isInterpolated ? 'interpolated' : 'observed');
+      const isInterp = posStatus === 'interpolated';
+      const isPropagated = posStatus === 'motion_propagated';
+      const isObserved = posStatus === 'observed';
       const x = px(det.bbox.xmin);
       const y = py(det.bbox.ymin);
       const w = (det.bbox.xmax - det.bbox.xmin) * width;
       const h = (det.bbox.ymax - det.bbox.ymin) * height;
 
       ctx.save();
-      ctx.globalAlpha = boxAlpha;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = isSynced ? 2.5 : 1.75;
-      if (!isSynced) ctx.setLineDash([5, 4]);
-      ctx.shadowColor = color;
-      ctx.shadowBlur = isSynced ? 6 : 0;
+      ctx.globalAlpha = isInterp ? boxAlpha * 0.55 : isPropagated ? boxAlpha * 0.78 : boxAlpha;
+      ctx.strokeStyle = isPropagated ? '#22d3ee' : color;
+      ctx.lineWidth = isSynced && isObserved ? 2.5 : 1.75;
+      if (isPropagated) ctx.setLineDash([2, 3]);
+      else if (!isSynced || isInterp) ctx.setLineDash([5, 4]);
+      ctx.shadowColor = isPropagated ? '#22d3ee' : color;
+      ctx.shadowBlur = isSynced && isObserved ? 6 : 0;
       ctx.strokeRect(x, y, w, h);
       ctx.shadowBlur = 0;
       ctx.setLineDash([]);
 
       // Subtle fill tint inside box
-      ctx.fillStyle = `${color}18`;
+      ctx.fillStyle = `${color}${isObserved ? '18' : '0c'}`;
       ctx.fillRect(x, y, w, h);
 
       // Label tag (use concise source hint for fallen bikes/vehicles when relevant)
       const isFallen = det.sourceLabel && /\bfallen\b/i.test(det.sourceLabel);
       const speedText =
-        session.isCalibrated && det.speedKmh !== null ? ` · ${det.speedKmh.toFixed(0)} km/h` : '';
+        isObserved && session.isCalibrated && det.speedKmh !== null
+          ? ` · ${det.speedKmh.toFixed(0)} km/h`
+          : '';
+      const estTag = isPropagated ? ' · flow est.' : isInterp ? ' · interp.' : '';
       const label = `${isFallen ? 'Fallen ' : ''}${CLASS_LABELS[det.objectClass]} #${String(det.trackId).padStart(2, '0')} (${Math.round(
         det.confidence * 100
-      )}%)${speedText}`;
+      )}%)${speedText}${estTag}`;
       ctx.font = '600 11px "DM Sans", sans-serif';
       const metrics = ctx.measureText(label);
       const tagW = metrics.width + 10;
       const tagH = 19;
       const tagY = Math.max(offsetY, y - tagH);
 
-      ctx.fillStyle = isFallen ? '#ef4444' : color;
+      ctx.fillStyle = isFallen ? '#ef4444' : isPropagated ? '#0e7490' : color;
       ctx.fillRect(x, tagY, tagW, tagH);
       ctx.fillStyle =
-        !isFallen && (det.objectClass === 'bus' || det.objectClass === 'person') ? '#04101f' : '#ffffff';
+        !isFallen && !isPropagated && (det.objectClass === 'bus' || det.objectClass === 'person')
+          ? '#04101f'
+          : '#ffffff';
       ctx.fillText(label, x + 5, tagY + 13.5);
       ctx.restore();
     }
@@ -310,9 +331,11 @@ export function VideoAnalysisPlayer({
 
   const togglePlay = () => {
     const v = videoRef.current;
-    if (!v) return;
+    if (!v || !canPlayVideo) return;
     if (v.paused) {
-      void v.play();
+      void v.play().catch(() => {
+        setIsPlaying(false);
+      });
       setIsPlaying(true);
     } else {
       v.pause();
@@ -417,27 +440,55 @@ export function VideoAnalysisPlayer({
           </div>
         ) : (
           <>
-            <video
-              ref={videoRef}
-              src={videoUrl}
-              poster={posterUrl}
-              muted={isMuted}
-              playsInline
-              onLoadedMetadata={(e) => {
-                const v = e.currentTarget;
-                setDuration(Number.isFinite(v.duration) ? v.duration : session?.video?.durationSec || 0);
-                if (v.videoWidth > 0 && v.videoHeight > 0) {
-                  setVideoNaturalSize({ width: v.videoWidth, height: v.videoHeight });
-                }
-                setCurrentTime(0);
-              }}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onEnded={() => setIsPlaying(false)}
-              onClick={togglePlay}
-              className="w-full h-full max-h-[460px] object-contain bg-black cursor-pointer"
-            />
+            {canPlayVideo ? (
+              <video
+                ref={videoRef}
+                src={videoUrl!}
+                poster={posterUrl}
+                muted={isMuted}
+                playsInline
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  setDuration(Number.isFinite(v.duration) ? v.duration : session?.video?.durationSec || 0);
+                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                    setVideoNaturalSize({ width: v.videoWidth, height: v.videoHeight });
+                  }
+                  setCurrentTime(0);
+                }}
+                onError={() => {
+                  setVideoError(true);
+                  setIsPlaying(false);
+                }}
+                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onEnded={() => setIsPlaying(false)}
+                onClick={togglePlay}
+                className="w-full h-full max-h-[460px] object-contain bg-black cursor-pointer"
+              />
+            ) : (
+              <div className="relative w-full h-full max-h-[460px] flex items-center justify-center bg-black">
+                {posterUrl ? (
+                  <img
+                    src={posterUrl}
+                    alt={session?.video?.originalName || 'Archived frame preview'}
+                    className="w-full h-full max-h-[460px] object-contain opacity-65"
+                  />
+                ) : null}
+                <div className="absolute inset-x-4 bottom-4 px-4 py-3 rounded-lg bg-amber-950/90 border border-amber-500/60 text-amber-100 text-xs flex flex-wrap items-center justify-between gap-3">
+                  <span>
+                    Source video file is unavailable on disk. Archived analytics and detections remain accessible.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onUploadClick}
+                    className="px-3 py-1 rounded bg-sky-600/80 hover:bg-sky-500 text-white font-semibold whitespace-nowrap transition-colors"
+                  >
+                    Upload Video
+                  </button>
+                </div>
+              </div>
+            )}
             <canvas
               ref={canvasRef}
               className="absolute inset-0 w-full h-full pointer-events-none"
@@ -523,7 +574,7 @@ export function VideoAnalysisPlayer({
       <div className="flex items-center gap-3 px-4 py-2.5 border-t border-sky-500/25 bg-[#061226]/95">
         <button
           type="button"
-          disabled={!videoUrl}
+          disabled={!canPlayVideo}
           onClick={togglePlay}
           aria-label={isPlaying ? 'Pause video' : 'Play video'}
           className="w-8 h-8 rounded-md flex items-center justify-center text-white hover:bg-sky-500/20 disabled:opacity-40 transition-colors shrink-0"
@@ -533,7 +584,7 @@ export function VideoAnalysisPlayer({
 
         <button
           type="button"
-          disabled={!videoUrl}
+          disabled={!canPlayVideo}
           onClick={() => setIsMuted((m) => !m)}
           aria-label={isMuted ? 'Unmute video' : 'Mute video'}
           className="w-8 h-8 rounded-md flex items-center justify-center text-slate-200 hover:bg-sky-500/20 disabled:opacity-40 transition-colors shrink-0"
@@ -549,7 +600,7 @@ export function VideoAnalysisPlayer({
             max={Math.max(0.1, duration || session?.video?.durationSec || 1)}
             step={0.05}
             value={Math.min(currentTime, duration || session?.video?.durationSec || 1)}
-            disabled={!videoUrl}
+            disabled={!canPlayVideo}
             onChange={(e) => handleSeek(Number(e.target.value))}
             aria-label="Video timeline seek"
             className="vk-slider w-full disabled:opacity-40"
@@ -582,7 +633,7 @@ export function VideoAnalysisPlayer({
 
         <select
           value={playbackRate}
-          disabled={!videoUrl}
+          disabled={!canPlayVideo}
           onChange={(e) => setPlaybackRate(Number(e.target.value))}
           aria-label="Playback speed"
           className="px-2 py-1 text-xs font-mono rounded-md bg-[#0b1f3f] border border-sky-500/35 text-white focus:outline-none focus:border-cyan-400 disabled:opacity-40 shrink-0"
@@ -595,7 +646,7 @@ export function VideoAnalysisPlayer({
 
         <button
           type="button"
-          disabled={!videoUrl}
+          disabled={!canPlayVideo}
           onClick={toggleFullscreen}
           aria-label="Toggle fullscreen"
           className="w-8 h-8 rounded-md flex items-center justify-center text-slate-200 hover:bg-sky-500/20 disabled:opacity-40 transition-colors shrink-0"

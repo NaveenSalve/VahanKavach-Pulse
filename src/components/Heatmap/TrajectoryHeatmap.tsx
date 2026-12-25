@@ -245,7 +245,12 @@ export function TrajectoryHeatmap({
                 <span className="text-sky-500/50">·</span>
               </>
             )}
-            <span>{heatmap.pointCount} pts</span>
+            <span>
+              {heatmap.observedPointCount ?? heatmap.pointCount} obs
+              {heatmap.interpolatedPointCount && heatmap.interpolatedPointCount > 0
+                ? ` · ${heatmap.interpolatedPointCount} interp`
+                : ''}
+            </span>
             {heatmap.flowVectors && heatmap.flowVectors.length > 0 && (
               <>
                 <span className="text-sky-500/50">·</span>

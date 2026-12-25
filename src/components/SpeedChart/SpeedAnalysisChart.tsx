@@ -31,11 +31,17 @@ const CONF_BADGE_CLASSES: Record<string, string> = {
 
 export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysisChartProps) {
   const isCalibrated = Boolean(metrics?.isCalibrated);
+  const speedQuality = metrics?.speedQuality;
+  const isMovingCamera = Boolean(speedQuality?.isMovingCamera);
   const calMode = metrics?.calibrationMode || (isCalibrated ? 'linear_2pt' : 'uncalibrated');
   const measConf = metrics?.measurementConfidence || (isCalibrated ? 'medium' : 'unavailable');
   const series = metrics?.speedSeries || [];
   const limit = metrics?.speedLimitKmh ?? 60;
   const history = metrics?.vehicleSpeedHistory || [];
+  const topRejections = Object.entries(speedQuality?.rejectionCounts || {})
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3);
 
   const chartData = series.map((pt) => ({
     label: pt.label,
@@ -92,7 +98,9 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
                 : 'bg-amber-950/75 border-amber-500/50 text-amber-300'
             }`}
           >
-            {CAL_MODE_LABELS[calMode] || 'UNCALIBRATED'}
+            {isMovingCamera
+              ? 'MOVING CAMERA'
+              : CAL_MODE_LABELS[calMode] || 'UNCALIBRATED'}
           </span>
           <span
             className={`px-2 py-0.5 rounded border font-semibold uppercase ${
@@ -139,6 +147,26 @@ export function SpeedAnalysisChart({ metrics, isDemoMode = false }: SpeedAnalysi
           </div>
         </div>
       </div>
+
+      {/* Speed Quality Diagnostics Strip */}
+      {speedQuality && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1.5 rounded-lg bg-[#030a18] border border-sky-500/20 text-[10px] font-mono tabular-nums">
+          <span className="text-emerald-300">
+            Accepted: <strong>{speedQuality.acceptedSamples}</strong>
+          </span>
+          <span className="text-rose-300">
+            Rejected: <strong>{speedQuality.rejectedSamples}</strong>
+          </span>
+          <span className="text-slate-300">
+            Stationary: <strong>{speedQuality.stationarySamples}</strong>
+          </span>
+          {topRejections.length > 0 && (
+            <span className="text-amber-300/90 truncate">
+              Top: {topRejections.map(([k, v]) => `${k.replace(/_/g, ' ')} (${v})`).join(' · ')}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Main Split: Chart + Compact Vehicle-Wise Speed History */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 min-h-0">

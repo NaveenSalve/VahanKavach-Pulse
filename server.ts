@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import { ensureStorageDirs } from './server/config.ts';
 import { getDb } from './server/database/db.ts';
+import { recoverStaleSosCountdowns } from './server/incidents/sosSimulator.ts';
 import { apiRouter } from './server/api/router.ts';
 import { wsHub } from './server/services/wsHub.ts';
 import { seedDefaultVideos } from './server/services/defaultLibrary.ts';
@@ -14,7 +15,13 @@ dotenv.config();
 
 async function bootstrap() {
   ensureStorageDirs();
-  getDb(); // Initialize SQLite schema immediately on boot
+  getDb(); // Initialize SQLite schema & migrations immediately on boot
+  const recovered = recoverStaleSosCountdowns();
+  if (recovered.recoveredIds.length > 0) {
+    console.log(
+      `Recovered ${recovered.recoveredIds.length} stale SOS countdown(s) (${recovered.recoveredExpired} expired, ${recovered.recoveredInterrupted} interrupted).`
+    );
+  }
   seedDefaultVideos()
     .then((r) => {
       if (r.imported > 0) console.log(`Seeded ${r.imported} default offline video(s).`);

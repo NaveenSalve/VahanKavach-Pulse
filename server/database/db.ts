@@ -1,5 +1,6 @@
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { PATHS, ensureStorageDirs } from '../config.ts';
+import { PATHS, ensureStorageDirs, resolveConfinedPath } from '../config.ts';
 import type {
   AnalysisSession,
   CameraConfig,
@@ -192,17 +193,172 @@ export function getDb(): DatabaseSync {
     );
   `);
 
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  applyMigrations(db);
+
   dbInstance = db;
   return db;
 }
 
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return cols.some((c) => c.name === column);
+}
+
+function safeAddColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  if (!hasColumn(db, table, column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+export function applyMigrations(db: DatabaseSync): void {
+  const applied = new Set(
+    (db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>).map(
+      (r) => Number(r.version)
+    )
+  );
+
+  if (!applied.has(1)) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      safeAddColumn(db, 'detections', 'is_interpolated', 'INTEGER NOT NULL DEFAULT 0');
+      safeAddColumn(db, 'detections', 'speed_rejected_reason', 'TEXT');
+      safeAddColumn(db, 'analysis_sessions', 'speed_quality_json', "TEXT NOT NULL DEFAULT '{}'");
+      safeAddColumn(db, 'tracks', 'accepted_speed_samples', 'INTEGER NOT NULL DEFAULT 0');
+      safeAddColumn(db, 'tracks', 'rejected_speed_samples', 'INTEGER NOT NULL DEFAULT 0');
+      safeAddColumn(db, 'tracks', 'stationary_samples', 'INTEGER NOT NULL DEFAULT 0');
+      safeAddColumn(db, 'tracks', 'speed_rejection_counts_json', "TEXT NOT NULL DEFAULT '{}'");
+      safeAddColumn(db, 'tracks', 'last_speed_rejection_reason', 'TEXT');
+      safeAddColumn(db, 'tracks', 'continuity_score', 'REAL');
+      safeAddColumn(db, 'tracks', 'uncertain_associations', 'INTEGER NOT NULL DEFAULT 0');
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_tracks_session ON tracks(session_id);
+        CREATE INDEX IF NOT EXISTS idx_incidents_event_id ON incidents(event_id);
+        CREATE INDEX IF NOT EXISTS idx_incidents_session ON incidents(session_id, timestamp_sec);
+        CREATE INDEX IF NOT EXISTS idx_sos_incident_state ON sos_simulations(incident_id, state);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sos_unique_active_sent
+          ON sos_simulations(incident_id)
+          WHERE state IN ('countdown', 'sent_simulated');
+      `);
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        1,
+        'diagnostics_continuity_and_sos_constraints',
+        new Date().toISOString()
+      );
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  if (!applied.has(2)) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      safeAddColumn(db, 'detections', 'position_status', "TEXT NOT NULL DEFAULT 'observed'");
+      safeAddColumn(db, 'detections', 'association_confidence', 'REAL');
+      safeAddColumn(db, 'detections', 'detector_latency_ms', 'REAL');
+      safeAddColumn(db, 'detections', 'model_version', 'TEXT');
+      safeAddColumn(db, 'detections', 'camera_motion_confidence', 'REAL');
+
+      safeAddColumn(db, 'analysis_sessions', 'engine_type', "TEXT NOT NULL DEFAULT 'legacy_gemini'");
+      safeAddColumn(db, 'analysis_sessions', 'model_version', 'TEXT');
+      safeAddColumn(db, 'analysis_sessions', 'tracker_type', "TEXT NOT NULL DEFAULT 'iou_centroid'");
+      safeAddColumn(db, 'analysis_sessions', 'processing_coverage_json', "TEXT NOT NULL DEFAULT '{}'");
+      safeAddColumn(db, 'analysis_sessions', 'camera_motion_json', "TEXT NOT NULL DEFAULT '{}'");
+
+      safeAddColumn(db, 'tracks', 'avg_association_confidence', 'REAL');
+      safeAddColumn(db, 'tracks', 'propagated_count', 'INTEGER NOT NULL DEFAULT 0');
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_detections_pos_status ON detections(session_id, position_status);
+        CREATE INDEX IF NOT EXISTS idx_sessions_engine_type ON analysis_sessions(engine_type);
+      `);
+
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        2,
+        'local_cv_engine_bytetrack_and_temporal_coverage',
+        new Date().toISOString()
+      );
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+}
+
+/** Reverses migration v1/v2 indexes cleanly without destroying existing session rows. */
+export function rollbackMigration(db: DatabaseSync, version: number): void {
+  if (version === 2) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_sessions_engine_type;
+        DROP INDEX IF EXISTS idx_detections_pos_status;
+      `);
+      db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(2);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+    return;
+  }
+  if (version === 1) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_sos_unique_active_sent;
+        DROP INDEX IF EXISTS idx_sos_incident_state;
+        DROP INDEX IF EXISTS idx_incidents_session;
+        DROP INDEX IF EXISTS idx_incidents_event_id;
+        DROP INDEX IF EXISTS idx_tracks_session;
+      `);
+      db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(1);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+}
+
+/** Allows isolated tests to close and reset the cached singleton cleanly. */
+export function resetDbForTesting(): void {
+  if (dbInstance) {
+    try {
+      dbInstance.close();
+    } catch {
+      // ignore close errors in tests
+    }
+    dbInstance = null;
+  }
+}
+
 export function mapVideoRow(row: Record<string, unknown>): VideoFileRecord {
   const id = String(row.id);
+  const storedName = String(row.stored_name);
   const thumb = row.thumbnail_path ? `/api/media/frames/${String(row.thumbnail_path)}` : null;
+  let fileAvailable = false;
+  try {
+    fileAvailable = fs.existsSync(resolveConfinedPath(PATHS.videos, storedName));
+  } catch {
+    fileAvailable = false;
+  }
   return {
     id,
     originalName: String(row.original_name),
-    storedName: String(row.stored_name),
+    storedName,
     mimeType: String(row.mime_type),
     sizeBytes: Number(row.size_bytes),
     durationSec: Number(row.duration_sec),
@@ -212,6 +368,7 @@ export function mapVideoRow(row: Record<string, unknown>): VideoFileRecord {
     codec: String(row.codec),
     streamUrl: `/api/videos/${id}/stream`,
     thumbnailUrl: thumb,
+    fileAvailable,
     createdAt: String(row.created_at),
   };
 }
@@ -232,6 +389,43 @@ export function mapConfigRow(row: Record<string, unknown>): CameraConfig {
 }
 
 export function mapSessionRow(row: Record<string, unknown>): AnalysisSession {
+  let speedQuality: AnalysisSession['speedQuality'] | undefined;
+  if (row.speed_quality_json && String(row.speed_quality_json).trim() !== '{}') {
+    try {
+      speedQuality = JSON.parse(String(row.speed_quality_json));
+    } catch {
+      speedQuality = undefined;
+    }
+  }
+  let processingCoverage: AnalysisSession['processingCoverage'] | undefined;
+  if (row.processing_coverage_json && String(row.processing_coverage_json).trim() !== '{}') {
+    try {
+      processingCoverage = JSON.parse(String(row.processing_coverage_json));
+    } catch {
+      processingCoverage = undefined;
+    }
+  }
+  let cameraMotion: AnalysisSession['cameraMotion'] | undefined;
+  if (row.camera_motion_json && String(row.camera_motion_json).trim() !== '{}') {
+    try {
+      cameraMotion = JSON.parse(String(row.camera_motion_json));
+    } catch {
+      cameraMotion = undefined;
+    }
+  }
+  const rawEngineType = String(row.engine_type || '');
+  const engineType: AnalysisSession['engineType'] =
+    rawEngineType === 'local_cv'
+      ? 'local_cv'
+      : rawEngineType === 'legacy_gemini'
+      ? 'legacy_gemini'
+      : /rt-detr|local/i.test(String(row.engine_label || ''))
+      ? 'local_cv'
+      : 'legacy_gemini';
+  const rawTracker = String(row.tracker_type || '');
+  const trackerType: AnalysisSession['trackerType'] =
+    rawTracker === 'bytetrack' ? 'bytetrack' : 'iou_centroid';
+
   return {
     id: String(row.id),
     videoId: String(row.video_id),
@@ -245,7 +439,13 @@ export function mapSessionRow(row: Record<string, unknown>): AnalysisSession {
     isCalibrated: Boolean(row.is_calibrated),
     errorMessage: row.error_message ? String(row.error_message) : null,
     engineLabel: String(row.engine_label),
+    engineType,
+    modelVersion: row.model_version ? String(row.model_version) : null,
+    trackerType,
     limitations: JSON.parse(String(row.limitations_json || '[]')),
+    speedQuality,
+    processingCoverage,
+    cameraMotion,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     completedAt: row.completed_at ? String(row.completed_at) : null,
@@ -253,6 +453,15 @@ export function mapSessionRow(row: Record<string, unknown>): AnalysisSession {
 }
 
 export function mapDetectionRow(row: Record<string, unknown>): DetectionRecord {
+  const isInterpolated = Boolean(row.is_interpolated);
+  const rawStatus = String(row.position_status || '');
+  const positionStatus: DetectionRecord['positionStatus'] =
+    rawStatus === 'motion_propagated'
+      ? 'motion_propagated'
+      : rawStatus === 'interpolated' || isInterpolated
+      ? 'interpolated'
+      : 'observed';
+
   return {
     id: Number(row.id),
     sessionId: String(row.session_id),
@@ -275,6 +484,22 @@ export function mapDetectionRow(row: Record<string, unknown>): DetectionRecord {
         ? null
         : Number(row.pixel_speed_px_per_sec),
     sourceLabel: row.source_label ? String(row.source_label) : undefined,
+    isInterpolated: isInterpolated || positionStatus === 'interpolated',
+    positionStatus,
+    associationConfidence:
+      row.association_confidence === null || row.association_confidence === undefined
+        ? null
+        : Number(row.association_confidence),
+    detectorLatencyMs:
+      row.detector_latency_ms === null || row.detector_latency_ms === undefined
+        ? null
+        : Number(row.detector_latency_ms),
+    modelVersion: row.model_version ? String(row.model_version) : null,
+    cameraMotionConfidence:
+      row.camera_motion_confidence === null || row.camera_motion_confidence === undefined
+        ? null
+        : Number(row.camera_motion_confidence),
+    speedRejectedReason: row.speed_rejected_reason ? String(row.speed_rejected_reason) : null,
   };
 }
 

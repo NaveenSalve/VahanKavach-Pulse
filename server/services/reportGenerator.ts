@@ -54,17 +54,38 @@ export function buildReportPayload(sessionId: string): AnalysisReportPayload {
     .prepare('SELECT * FROM tracks WHERE session_id = ? ORDER BY track_id ASC')
     .all(sessionId) as Array<Record<string, unknown>>;
 
-  const tracks: TrackSummary[] = trackRows.map((r) => ({
-    trackId: Number(r.track_id),
-    objectClass: String(r.object_class) as ObjectClass,
-    firstTimestampSec: Number(r.first_timestamp_sec),
-    lastTimestampSec: Number(r.last_timestamp_sec),
-    frameCount: Number(r.frame_count),
-    avgConfidence: Number(r.avg_confidence),
-    maxSpeedKmh: r.max_speed_kmh === null || r.max_speed_kmh === undefined ? null : Number(r.max_speed_kmh),
-    avgPixelSpeed: r.avg_pixel_speed === null || r.avg_pixel_speed === undefined ? null : Number(r.avg_pixel_speed),
-    points: JSON.parse(String(r.points_json || '[]')),
-  }));
+  const tracks: TrackSummary[] = trackRows.map((r) => {
+    let speedRejectionCounts: Record<string, number> = {};
+    try {
+      speedRejectionCounts = JSON.parse(String(r.speed_rejection_counts_json || '{}'));
+    } catch {
+      speedRejectionCounts = {};
+    }
+    return {
+      trackId: Number(r.track_id),
+      objectClass: String(r.object_class) as ObjectClass,
+      firstTimestampSec: Number(r.first_timestamp_sec),
+      lastTimestampSec: Number(r.last_timestamp_sec),
+      frameCount: Number(r.frame_count),
+      avgConfidence: Number(r.avg_confidence),
+      maxSpeedKmh: r.max_speed_kmh === null || r.max_speed_kmh === undefined ? null : Number(r.max_speed_kmh),
+      avgPixelSpeed: r.avg_pixel_speed === null || r.avg_pixel_speed === undefined ? null : Number(r.avg_pixel_speed),
+      points: JSON.parse(String(r.points_json || '[]')),
+      acceptedSpeedSamples: Number(r.accepted_speed_samples || 0),
+      rejectedSpeedSamples: Number(r.rejected_speed_samples || 0),
+      stationarySamples: Number(r.stationary_samples || 0),
+      speedRejectionCounts,
+      lastSpeedRejectionReason: r.last_speed_rejection_reason ? String(r.last_speed_rejection_reason) : null,
+      continuityScore:
+        r.continuity_score === null || r.continuity_score === undefined ? null : Number(r.continuity_score),
+      uncertainAssociations: Number(r.uncertain_associations || 0),
+      avgAssociationConfidence:
+        r.avg_association_confidence === null || r.avg_association_confidence === undefined
+          ? null
+          : Number(r.avg_association_confidence),
+      propagatedCount: Number(r.propagated_count || 0),
+    };
+  });
 
   return {
     session: { ...session, video, config },
@@ -94,6 +115,16 @@ export function generateCsvReport(payload: AnalysisReportPayload): string {
   lines.push(['Session', 'Session ID', payload.session.id].map(csvCell).join(','));
   lines.push(['Session', 'Status', payload.session.status].map(csvCell).join(','));
   lines.push(['Session', 'Engine', payload.session.engineLabel].map(csvCell).join(','));
+  lines.push(['Session', 'Engine Type', payload.session.engineType || 'legacy_gemini'].map(csvCell).join(','));
+  lines.push(['Session', 'Tracker', payload.session.trackerType || 'iou_centroid'].map(csvCell).join(','));
+  if (payload.session.processingCoverage) {
+    const pc = payload.session.processingCoverage;
+    lines.push(['Coverage', 'Analysis FPS', pc.analysisFps].map(csvCell).join(','));
+    lines.push(['Coverage', 'Decoded Frames', pc.decodedFrames].map(csvCell).join(','));
+    lines.push(['Coverage', 'Coverage (%)', pc.coveragePct].map(csvCell).join(','));
+    lines.push(['Coverage', 'Dropped Frames', pc.droppedFrames].map(csvCell).join(','));
+    lines.push(['Coverage', 'Max Detector Gap (s)', pc.observedMaxGapSec].map(csvCell).join(','));
+  }
   lines.push(['Video', 'Filename', payload.video.originalName].map(csvCell).join(','));
   lines.push(['Video', 'Resolution', `${payload.video.width}x${payload.video.height}`].map(csvCell).join(','));
   lines.push(['Video', 'Duration (s)', payload.video.durationSec].map(csvCell).join(','));
@@ -102,7 +133,29 @@ export function generateCsvReport(payload: AnalysisReportPayload): string {
   lines.push(['Camera', 'Mode', payload.config.cameraMode].map(csvCell).join(','));
   lines.push(['Camera', 'View', payload.config.cameraView].map(csvCell).join(','));
   lines.push(['Camera', 'Speed Limit (km/h)', payload.config.speedLimitKmh].map(csvCell).join(','));
-  lines.push(['Calibration', 'Calibrated', payload.metrics.isCalibrated ? 'Yes' : 'No (Uncalibrated)'].map(csvCell).join(','));
+  const isMovingCam =
+    payload.config.cameraMode === 'in_vehicle' || Boolean(payload.metrics.speedQuality?.isMovingCamera);
+  const sq = payload.metrics.speedQuality;
+  lines.push(
+    [
+      'Calibration',
+      'Calibrated',
+      isMovingCam
+        ? 'No (Moving Camera — disabled)'
+        : payload.metrics.isCalibrated
+        ? `Yes (${payload.config.calibration.mode === 'homography_4pt' ? '4-pt homography' : '2-pt linear'})`
+        : 'No (Uncalibrated)',
+    ]
+      .map(csvCell)
+      .join(',')
+  );
+  if (sq) {
+    lines.push(['SpeedQuality', 'Confidence', sq.confidence].map(csvCell).join(','));
+    lines.push(['SpeedQuality', 'Accepted Samples', sq.acceptedSamples].map(csvCell).join(','));
+    lines.push(['SpeedQuality', 'Rejected Samples', sq.rejectedSamples].map(csvCell).join(','));
+    lines.push(['SpeedQuality', 'Stationary Samples', sq.stationarySamples].map(csvCell).join(','));
+    lines.push(['SpeedQuality', 'Calibration Reason', sq.calibrationReason].map(csvCell).join(','));
+  }
   lines.push(['Metrics', 'Unique Tracked Objects', payload.metrics.uniqueTrackedObjects].map(csvCell).join(','));
   lines.push(['Metrics', 'Total Frame Detections', payload.metrics.totalFrameDetections].map(csvCell).join(','));
   lines.push(
@@ -198,6 +251,15 @@ export async function generatePdfReport(payload: AnalysisReportPayload): Promise
     doc.fillColor('#0F172A').fontSize(12).font('Helvetica-Bold').text('1. Session & Video Metadata');
     doc.moveDown(0.3);
     doc.fontSize(9.5).font('Helvetica').fillColor('#1E293B');
+    const pdfMovingCam =
+      payload.config.cameraMode === 'in_vehicle' || Boolean(payload.metrics.speedQuality?.isMovingCamera);
+    const calSummary = pdfMovingCam
+      ? 'MOVING CAMERA — Stationary homography & km/h disabled'
+      : payload.metrics.isCalibrated
+      ? payload.config.calibration.mode === 'homography_4pt'
+        ? `Calibrated (4-pt homography: ${payload.config.calibration.widthMeters ?? '?'}m x ${payload.config.calibration.lengthMeters ?? '?'}m)`
+        : `Calibrated (2-pt linear: ${payload.config.calibration.distanceMeters} m ref)`
+      : 'Uncalibrated (km/h unavailable)';
     const metaPairs: Array<[string, string]> = [
       ['Session ID', payload.session.id],
       ['Status', payload.session.status],
@@ -206,7 +268,7 @@ export async function generatePdfReport(payload: AnalysisReportPayload): Promise
       ['Resolution / FPS / Codec', `${payload.video.width}x${payload.video.height}  |  ${payload.video.fps} fps  |  ${payload.video.codec}`],
       ['Duration', `${payload.video.durationSec.toFixed(2)} seconds`],
       ['Camera Mode / View', `${payload.config.cameraMode}  /  ${payload.config.cameraView}`],
-      ['Calibration Status', payload.metrics.isCalibrated ? `Calibrated (${payload.config.calibration.distanceMeters} m ref)` : 'Uncalibrated (km/h unavailable)'],
+      ['Calibration Status', calSummary],
       ['Configured Speed Limit', `${payload.config.speedLimitKmh} km/h`],
     ];
     for (const [k, v] of metaPairs) {
@@ -237,6 +299,12 @@ export async function generatePdfReport(payload: AnalysisReportPayload): Promise
     doc.text(
       `Risk Events: ${payload.metrics.riskEventCount}  |  Incident Candidates: ${payload.metrics.incidentCandidateCount}`
     );
+    if (payload.metrics.speedQuality) {
+      const sq = payload.metrics.speedQuality;
+      doc.text(
+        `Speed Quality: ${(sq.confidence || 'unavailable').toUpperCase()}  |  Accepted: ${sq.acceptedSamples}  |  Rejected: ${sq.rejectedSamples}  |  Stationary: ${sq.stationarySamples}`
+      );
+    }
 
     doc.moveDown(0.8);
     doc.fillColor('#0F172A').fontSize(12).font('Helvetica-Bold').text('3. Vehicle & Pedestrian Distribution');

@@ -247,6 +247,14 @@ export function IncidentsPage({
                     <span>Tracks: {ev.involvedTrackIds.join(', ') || '—'}</span>
                     <span>·</span>
                     <span>{ev.ruleStatus}</span>
+                    {typeof ev.measurements?.lifecycleStage === 'string' && (
+                      <>
+                        <span>·</span>
+                        <span className="text-cyan-300 uppercase">
+                          {ev.measurements.lifecycleStage.replace(/_/g, ' ')}
+                        </span>
+                      </>
+                    )}
                   </div>
                   <div className="text-sm font-semibold text-white">{ev.title}</div>
                   <p className="text-xs text-slate-300 leading-relaxed">{ev.reason}</p>

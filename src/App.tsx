@@ -186,7 +186,9 @@ export default function App() {
       setBackendOnline(Boolean(h.ok));
       setSessions(sessList);
       setVideos(vidList);
-      setActiveSessionId((prev) => prev || sessList[0]?.id || null);
+      const defaultSession =
+        sessList.find((s) => s.video?.fileAvailable !== false) || sessList[0] || null;
+      setActiveSessionId((prev) => prev || defaultSession?.id || null);
     } catch {
       setBackendOnline(false);
     }
